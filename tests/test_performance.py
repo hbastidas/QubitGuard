@@ -7,6 +7,7 @@ cryptographic operations to ensure optimizations are effective.
 import os
 import time
 import logging
+import sqlite3
 import pytest
 import tempfile
 from pathlib import Path
@@ -225,6 +226,9 @@ def test_audit_log_context_manager(crypto_manager, temp_dir):
         audit_log.log_event("Test event 2")
     
     # Connection should be closed after context exit
+    with pytest.raises(sqlite3.ProgrammingError):
+        audit_log.conn.execute("SELECT 1")
+
     # Verify by creating a new instance and reading
     with AuditLog(crypto_manager, str(db_path)) as audit_log:
         # Verify logged events
