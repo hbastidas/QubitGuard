@@ -44,6 +44,7 @@ import os
 import logging
 import sqlite3
 import struct
+import threading
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -98,26 +99,39 @@ class CryptoManager:
         # Lazy initialization for ECDSA keys (only generated when needed)
         self._ecdsa_private_key = None
         self._ecdsa_public_key = None
+        self._ecdsa_key_lock = threading.Lock()
         
         # Cache OQS objects for better performance
         self._key_exchange_cache = None
         self._signature_cache = None
 
+    def _ensure_ecdsa_key_pair(self):
+        """Ensure ECDSA key pair is initialized consistently and safely."""
+        if self._ecdsa_private_key is None or self._ecdsa_public_key is None:
+            with self._ecdsa_key_lock:
+                if self._ecdsa_private_key is None and self._ecdsa_public_key is None:
+                    private_key = ec.generate_private_key(ec.SECP256R1(), self.backend)
+                    self._ecdsa_private_key = private_key
+                    self._ecdsa_public_key = private_key.public_key()
+                elif self._ecdsa_private_key is not None and self._ecdsa_public_key is None:
+                    self._ecdsa_public_key = self._ecdsa_private_key.public_key()
+                elif self._ecdsa_private_key is None and self._ecdsa_public_key is not None:
+                    private_key = ec.generate_private_key(ec.SECP256R1(), self.backend)
+                    self._ecdsa_private_key = private_key
+                    self._ecdsa_public_key = private_key.public_key()
+        return self._ecdsa_private_key, self._ecdsa_public_key
+
     @property
     def ecdsa_private_key(self):
         """Lazy initialization of ECDSA private key."""
-        if self._ecdsa_private_key is None:
-            self._ecdsa_private_key = ec.generate_private_key(ec.SECP256R1(), self.backend)
-            self._ecdsa_public_key = self._ecdsa_private_key.public_key()
-        return self._ecdsa_private_key
+        private_key, _ = self._ensure_ecdsa_key_pair()
+        return private_key
 
     @property
     def ecdsa_public_key(self):
         """Lazy initialization of ECDSA public key."""
-        if self._ecdsa_public_key is None:
-            # Accessing ecdsa_private_key will initialize both keys
-            _ = self.ecdsa_private_key
-        return self._ecdsa_public_key
+        _, public_key = self._ensure_ecdsa_key_pair()
+        return public_key
 
     def _get_key_exchange(self):
         """Get cached KeyEncapsulation object or create new one."""
@@ -612,8 +626,6 @@ class AuditLog:
         self.conn = sqlite3.connect(db_path)
         self.conn.execute('''CREATE TABLE IF NOT EXISTS audit_log
                              (id INTEGER PRIMARY KEY, event TEXT, signature BLOB, public_key BLOB)''')
-        # Create index for faster queries on id
-        self.conn.execute('''CREATE INDEX IF NOT EXISTS idx_audit_log_id ON audit_log(id)''')
 
     def log_event(self, event):
         """Record an event with quantum-resistant digital signature.
@@ -692,7 +704,6 @@ class AuditLog:
         """
         if self.conn:
             self.conn.close()
-            self.conn = None
 
     def __enter__(self):
         """Context manager entry."""

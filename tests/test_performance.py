@@ -11,7 +11,12 @@ import pytest
 import tempfile
 from pathlib import Path
 from QubitGuard.crypto_manager import CryptoManager, KeyManager, AuditLog
-from QubitGuard.performance_utils import timing_decorator, batch_read_files, batch_write_files
+from QubitGuard.performance_utils import (
+    timing_decorator,
+    batch_read_files,
+    batch_write_files,
+    MemoryEfficientBuffer
+)
 
 
 @pytest.fixture
@@ -195,6 +200,13 @@ def test_batch_file_operations(temp_dir):
     io_threshold = float(os.environ.get('QUBITGUARD_IO_THRESHOLD', '1.0'))
     assert write_time < io_threshold, f"Batch write is too slow: {write_time:.4f}s"
     assert read_time < io_threshold, f"Batch read is too slow: {read_time:.4f}s"
+
+
+def test_memory_efficient_buffer_rejects_nonpositive_chunk_size():
+    """Test chunk size validation for MemoryEfficientBuffer."""
+    for invalid_chunk_size in (0, -1):
+        with pytest.raises(ValueError):
+            MemoryEfficientBuffer(chunk_size=invalid_chunk_size)
 
 
 def test_audit_log_context_manager(crypto_manager, temp_dir):

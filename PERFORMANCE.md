@@ -50,22 +50,16 @@ if logging.getLogger().isEnabledFor(logging.INFO):
 - Reduces CPU usage in production environments
 - Maintains full debugging capability when needed
 
-### 3. Database Indexing for Audit Logs
+### 3. Efficient Primary-Key Lookups for Audit Logs
 
-**Problem**: Queries on the audit log table were performing full table scans for each lookup by ID.
+**Problem**: Performance documentation incorrectly described `id` lookups as full table scans.
 
-**Solution**: Added an index on the `id` column of the `audit_log` table.
-
-**Code**:
-```python
-self.conn.execute('''CREATE INDEX IF NOT EXISTS idx_audit_log_id 
-                     ON audit_log(id)''')
-```
+**Solution**: Use `id INTEGER PRIMARY KEY`, which already uses SQLite rowid indexing for efficient lookups without an extra secondary index.
 
 **Impact**:
-- O(log n) lookup time instead of O(n)
-- Significant speedup for large audit logs
-- Better scalability for production deployments
+- Keeps efficient primary-key lookups
+- Avoids redundant index storage and maintenance overhead
+- Reduces write-time overhead during inserts
 
 ### 4. Context Manager for AuditLog
 

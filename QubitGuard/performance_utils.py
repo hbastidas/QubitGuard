@@ -88,6 +88,8 @@ class MemoryEfficientBuffer:
         Args:
             chunk_size (int): Size of chunks to process (default: 64KB)
         """
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer")
         self.chunk_size = chunk_size
     
     def read_in_chunks(self, file_path):
