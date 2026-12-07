@@ -12,6 +12,7 @@ Provides a transparent command-line interface supporting:
 
 import base64
 import datetime
+import hashlib
 import json
 import os
 import sys
@@ -25,9 +26,11 @@ from .crypto_manager import CryptoManager
 from .hybrid import (
     Identity,
     KEYPAIR_JOURNAL_FILENAME,
+    KeypairRotationError,
     PublicKeyBundle,
     QubitGuard,
     VALID_INSPECT_TYPES,
+    _is_managed_keypair_dir,
     _recover_pending_rotation_locked,
     _write_json_atomic,
     inspect_packet,
@@ -35,6 +38,7 @@ from .hybrid import (
     is_v2_packet,
     is_v2_signature,
     keypair_lock as _keypair_lock,
+    load_managed_public_bundle,
     recover_pending_keypair_rotation,
 )
 from .suites import CipherSuiteRegistry, VALID_PROFILES
@@ -51,25 +55,29 @@ def _resolve_passphrase(
     passphrase_stdin: bool = False,
     passphrase_prompt: bool = False,
     *,
+    allow_env: bool = True,
     confirm: bool = False,
 ):
-    """Resolve a bundle passphrase from CLI option/env, stdin, or interactive prompt."""
-    sources = (
+    """Resolve a bundle passphrase from CLI option, stdin, prompt, or envvar."""
+    explicit_sources = (
         (passphrase is not None)
         + bool(passphrase_stdin)
         + bool(passphrase_prompt)
     )
-    if sources > 1:
+    if explicit_sources > 1:
         raise click.ClickException(
-            "Specify only one of --passphrase (or QUBITGUARD_PASSPHRASE), "
-            "--passphrase-stdin, or --passphrase-prompt"
+            "Specify only one of --passphrase, --passphrase-stdin, or --passphrase-prompt"
         )
     if passphrase_stdin:
         line = sys.stdin.readline()
         return line.rstrip("\r\n")
     if passphrase_prompt:
         return click.prompt("Passphrase", hide_input=True, confirmation_prompt=confirm)
-    return passphrase
+    if passphrase is not None:
+        return passphrase
+    if allow_env:
+        return os.environ.get("QUBITGUARD_PASSPHRASE")
+    return None
 
 
 def _stage_and_save_v2_keypair(
@@ -104,15 +112,35 @@ def _stage_and_save_v2_keypair(
             if ensure_newer_than:
                 stale_mtimes = [p.stat().st_mtime_ns for p in ensure_newer_than if p.exists()]
                 if stale_mtimes:
-                    pub_stat = pub_tmp.stat()
                     max_stale = max(stale_mtimes)
+                    pub_stat = pub_tmp.stat()
                     if pub_stat.st_mtime_ns <= max_stale:
-                        os.utime(pub_tmp, ns=(pub_stat.st_atime_ns, max_stale + 1_000_000))
+                        for delta_ns in (
+                            1_000_000,
+                            1_000_000_000,
+                            2_000_000_000,
+                            4_000_000_000,
+                        ):
+                            os.utime(
+                                pub_tmp,
+                                ns=(pub_stat.st_atime_ns, max_stale + delta_ns),
+                            )
+                            pub_stat = pub_tmp.stat()
+                            if pub_stat.st_mtime_ns > max_stale:
+                                break
+                        else:
+                            raise OSError(
+                                "Failed to set v2 public bundle mtime strictly newer "
+                                "than stale legacy .bin files on this filesystem"
+                            )
 
             priv_backup = None
+            original_priv_sha256 = None
             journal_written = False
             try:
                 if priv_target.exists():
+                    orig_priv_bytes = priv_target.read_bytes()
+                    original_priv_sha256 = hashlib.sha256(orig_priv_bytes).hexdigest()
                     fd, name = tempfile.mkstemp(
                         dir=str(output_dir), prefix=".private.qgk.", suffix=".bak"
                     )
@@ -123,7 +151,7 @@ def _stage_and_save_v2_keypair(
                             pass
                     priv_backup = Path(name)
                     with os.fdopen(fd, "wb") as backup:
-                        backup.write(priv_target.read_bytes())
+                        backup.write(orig_priv_bytes)
                         backup.flush()
                         os.fsync(backup.fileno())
 
@@ -135,6 +163,7 @@ def _stage_and_save_v2_keypair(
                         "pub_tmp": pub_tmp.name,
                         "priv_backup": priv_backup.name if priv_backup is not None else None,
                         "had_existing_priv": priv_backup is not None,
+                        "original_priv_sha256": original_priv_sha256,
                     },
                     mode=0o600,
                 )
@@ -221,7 +250,6 @@ def profiles():
 @click.option(
     '--passphrase',
     default=None,
-    envvar='QUBITGUARD_PASSPHRASE',
     help='Optional passphrase to encrypt the private key bundle with AES-256-GCM (Argon2id or scrypt); prefer QUBITGUARD_PASSPHRASE, --passphrase-stdin, or --passphrase-prompt',
 )
 @click.option(
@@ -243,37 +271,18 @@ def profiles():
 )
 def genkeys(output_dir, profile, passphrase, passphrase_stdin, passphrase_prompt, owner):
     """Generate post-quantum key pairs (unified v2 hybrid bundle + v1 compatibility)."""
+    explicit_passphrase = (
+        passphrase is not None or passphrase_stdin or passphrase_prompt
+    )
     resolved_passphrase = _resolve_passphrase(
-        passphrase, passphrase_stdin, passphrase_prompt, confirm=True
+        passphrase, passphrase_stdin, passphrase_prompt, allow_env=True, confirm=True
     )
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     owner_name = owner or output_dir.name.replace('_keys', '') or 'user'
     target_profile = (profile or 'high').lower()
-    explicit_v2 = profile is not None or resolved_passphrase is not None
-
-    legacy_key_files = None
-    legacy_skip_reason = None
-    if not explicit_v2:
-        enabled_kems = set(OQS.get_enabled_kem_mechanisms())
-        enabled_sigs = set(OQS.get_enabled_sig_mechanisms())
-        legacy_available = "Kyber512" in enabled_kems and "Dilithium3" in enabled_sigs
-        if legacy_available:
-            crypto_manager = CryptoManager()
-            secret_key, public_key = crypto_manager.generate_key_exchange_pair()
-            signing_private_key, signing_public_key = crypto_manager.generate_signing_pair()
-            legacy_key_files = {
-                output_dir / 'kyber_private_key.bin': secret_key,
-                output_dir / 'kyber_public_key.bin': public_key,
-                output_dir / 'dilithium_private_key.bin': signing_private_key,
-                output_dir / 'dilithium_public_key.bin': signing_public_key,
-            }
-        else:
-            legacy_skip_reason = (
-                "legacy v1 algorithms are unavailable in this liboqs build "
-                "(requires Kyber512 and Dilithium3)"
-            )
+    explicit_v2 = profile is not None or explicit_passphrase
 
     identity = None
     pub_bundle_path = None
@@ -288,12 +297,6 @@ def genkeys(output_dir, profile, passphrase, passphrase_stdin, passphrase_prompt
     try:
         qg = QubitGuard(profile=target_profile)
         identity = qg.generate_identity(owner=owner_name, profile=target_profile)
-        pub_bundle_path, priv_bundle_path = _stage_and_save_v2_keypair(
-            identity,
-            output_dir,
-            passphrase=resolved_passphrase,
-            ensure_newer_than=stale_legacy_paths,
-        )
     except ValueError as exc:
         raise click.ClickException(str(exc))
     except RuntimeError as exc:
@@ -301,26 +304,69 @@ def genkeys(output_dir, profile, passphrase, passphrase_stdin, passphrase_prompt
             raise click.ClickException(str(exc))
         v2_skip_reason = str(exc)
 
+    if identity is not None:
+        try:
+            pub_bundle_path, priv_bundle_path = _stage_and_save_v2_keypair(
+                identity,
+                output_dir,
+                passphrase=resolved_passphrase,
+                ensure_newer_than=stale_legacy_paths,
+            )
+        except (ValueError, KeypairRotationError, OSError) as exc:
+            raise click.ClickException(str(exc))
+
     # Preserve legacy v1 .bin files when invoked without explicit v2 flags so
     # existing scripts and v1 workflows remain 100% compatible even if v2
     # algorithms are not enabled in the local liboqs build.
     generated_legacy = False
-    if legacy_key_files is not None:
-        try:
-            for filepath, key_data in legacy_key_files.items():
-                with open(filepath, 'wb') as f:
-                    f.write(key_data)
-            generated_legacy = True
-        except OSError as exc:
-            if pub_bundle_path is not None and priv_bundle_path is not None:
+    legacy_skip_reason = None
+    if not explicit_v2:
+        enabled_kems = set(OQS.get_enabled_kem_mechanisms())
+        enabled_sigs = set(OQS.get_enabled_sig_mechanisms())
+        legacy_available = "Kyber512" in enabled_kems and "Dilithium3" in enabled_sigs
+        if legacy_available:
+            try:
+                crypto_manager = CryptoManager()
+                secret_key, public_key = crypto_manager.generate_key_exchange_pair()
+                signing_private_key, signing_public_key = crypto_manager.generate_signing_pair()
+                key_files = {
+                    output_dir / 'kyber_private_key.bin': secret_key,
+                    output_dir / 'kyber_public_key.bin': public_key,
+                    output_dir / 'dilithium_private_key.bin': signing_private_key,
+                    output_dir / 'dilithium_public_key.bin': signing_public_key,
+                }
+                for filepath, key_data in key_files.items():
+                    with open(filepath, 'wb') as f:
+                        f.write(key_data)
+                generated_legacy = True
+            except Exception as exc:
+                if pub_bundle_path is not None and priv_bundle_path is not None:
+                    raise click.ClickException(
+                        f"Committed v2 keypair ({pub_bundle_path}, {priv_bundle_path}), "
+                        f"but failed generating or writing legacy v1 keys: {exc}"
+                    ) from exc
                 raise click.ClickException(
-                    f"Committed v2 keypair ({pub_bundle_path}, {priv_bundle_path}), "
-                    f"but failed writing legacy v1 keys: {exc}"
+                    f"Failed generating or writing legacy v1 keys: {exc}"
                 ) from exc
-            raise click.ClickException(f"Failed writing legacy v1 keys: {exc}") from exc
+        else:
+            legacy_skip_reason = (
+                "legacy v1 algorithms are unavailable in this liboqs build "
+                "(requires Kyber512 and Dilithium3)"
+            )
+
+    v2_committed = (
+        identity is not None
+        and pub_bundle_path is not None
+        and priv_bundle_path is not None
+    )
+    if not v2_committed and not generated_legacy:
+        raise click.ClickException(
+            f"Unable to generate keys: {legacy_skip_reason or 'legacy v1 generation skipped'}. "
+            f"{v2_skip_reason or 'v2 profiles are also unavailable.'}"
+        )
 
     click.echo("✅ Keys generated successfully:")
-    if identity is not None:
+    if v2_committed:
         click.echo(f"   🛡️  Profile: {target_profile}")
         click.echo(f"   🔑 KEM algorithms: {', '.join(identity.public_bundle.kem_public_keys.keys())}")
         click.echo(f"   ✍️  Signature algorithms: {', '.join(identity.public_bundle.sig_public_keys.keys())}")
@@ -335,13 +381,7 @@ def genkeys(output_dir, profile, passphrase, passphrase_stdin, passphrase_prompt
         click.echo(f"   📄 Dilithium private key saved to: {output_dir}/dilithium_private_key.bin")
         click.echo(f"   📄 Dilithium public key saved to: {output_dir}/dilithium_public_key.bin")
     elif legacy_skip_reason is not None:
-        if identity is not None:
-            click.echo(f"   ⚠️  Skipped optional legacy v1 keys: {legacy_skip_reason}")
-        else:
-            raise click.ClickException(
-                f"Unable to generate keys: {legacy_skip_reason}. "
-                f"{v2_skip_reason or 'v2 profiles are also unavailable.'}"
-            )
+        click.echo(f"   ⚠️  Skipped optional legacy v1 keys: {legacy_skip_reason}")
 
 
 @cli.command()
@@ -369,8 +409,8 @@ def genkeys(output_dir, profile, passphrase, passphrase_stdin, passphrase_prompt
     help='Prefer archival multi-family suite when supported by key bundles',
 )
 @click.option(
-    '--passphrase', default=None, envvar='QUBITGUARD_PASSPHRASE',
-    help='Passphrase if your private key bundle is encrypted (or set QUBITGUARD_PASSPHRASE)',
+    '--passphrase', default=None,
+    help='Passphrase if your private key bundle is encrypted (or set QUBITGUARD_PASSPHRASE for v2)',
 )
 @click.option(
     '--passphrase-stdin', is_flag=True, default=False,
@@ -385,8 +425,8 @@ def encrypt(
     passphrase, passphrase_stdin, passphrase_prompt,
 ):
     """Encrypt and sign a message (auto-detects v2 bundles or legacy v1 keys)."""
-    resolved_passphrase = _resolve_passphrase(
-        passphrase, passphrase_stdin, passphrase_prompt
+    explicit_passphrase = (
+        passphrase is not None or passphrase_stdin or passphrase_prompt
     )
     pub_is_v2 = is_v2_key_bundle_file(public_key)
     sig_is_v2 = is_v2_key_bundle_file(signing_key)
@@ -396,6 +436,9 @@ def encrypt(
             raise click.ClickException(
                 "Cannot mix v2 (.qgk) key bundles with legacy v1 (.bin) keys"
             )
+        resolved_passphrase = _resolve_passphrase(
+            passphrase, passphrase_stdin, passphrase_prompt, allow_env=True
+        )
         try:
             recipient_bundle = PublicKeyBundle.load(public_key)
             sender_identity = Identity.load_private(signing_key, passphrase=resolved_passphrase)
@@ -421,8 +464,8 @@ def encrypt(
         click.echo(f"   ✍️  Signatures: {' + '.join(suite['signatures'])}")
         return
 
-    # Legacy v1 path
-    if profile is not None or archive or resolved_passphrase is not None:
+    # Legacy v1 path: ignore ambient QUBITGUARD_PASSPHRASE, reject explicit flags
+    if profile is not None or archive or explicit_passphrase:
         raise click.ClickException(
             "Legacy v1 encryption does not support --profile/--archive/--passphrase; use v2 .qgk key bundles"
         )
@@ -457,8 +500,8 @@ def encrypt(
     help="File containing sender's public key bundle (.qgk) or legacy v1 signing public key (.bin)",
 )
 @click.option(
-    '--passphrase', default=None, envvar='QUBITGUARD_PASSPHRASE',
-    help='Passphrase if your private key bundle is encrypted (or set QUBITGUARD_PASSPHRASE)',
+    '--passphrase', default=None,
+    help='Passphrase if your private key bundle is encrypted (or set QUBITGUARD_PASSPHRASE for v2)',
 )
 @click.option(
     '--passphrase-stdin', is_flag=True, default=False,
@@ -473,13 +516,16 @@ def decrypt(
     passphrase, passphrase_stdin, passphrase_prompt,
 ):
     """Decrypt and verify a message (auto-detects v1 or v2 suite from packet header)."""
-    resolved_passphrase = _resolve_passphrase(
-        passphrase, passphrase_stdin, passphrase_prompt
+    explicit_passphrase = (
+        passphrase is not None or passphrase_stdin or passphrase_prompt
     )
     with open(encrypted_file, 'rb') as f:
         encrypted_data = f.read()
 
     if is_v2_packet(encrypted_data):
+        resolved_passphrase = _resolve_passphrase(
+            passphrase, passphrase_stdin, passphrase_prompt, allow_env=True
+        )
         try:
             recipient_identity = Identity.load_private(private_key, passphrase=resolved_passphrase)
             sender_bundle = PublicKeyBundle.load(sender_signing_key)
@@ -498,8 +544,8 @@ def decrypt(
             raise click.ClickException(f"Error decrypting: {exc}")
         return
 
-    # Legacy v1 path
-    if resolved_passphrase is not None:
+    # Legacy v1 path: ignore ambient QUBITGUARD_PASSPHRASE, reject explicit flags
+    if explicit_passphrase:
         raise click.ClickException(
             "Legacy v1 decryption does not support --passphrase; use v2 .qgk key bundles"
         )
@@ -538,8 +584,8 @@ def decrypt(
     help='Optional security profile when signing with a multi-suite bundle',
 )
 @click.option(
-    '--passphrase', default=None, envvar='QUBITGUARD_PASSPHRASE',
-    help='Passphrase if your private key bundle is encrypted (or set QUBITGUARD_PASSPHRASE)',
+    '--passphrase', default=None,
+    help='Passphrase if your private key bundle is encrypted (or set QUBITGUARD_PASSPHRASE for v2)',
 )
 @click.option(
     '--passphrase-stdin', is_flag=True, default=False,
@@ -554,10 +600,13 @@ def sign(
     passphrase, passphrase_stdin, passphrase_prompt,
 ):
     """Sign a message (v2 multi-signature or legacy v1 Dilithium3)."""
-    resolved_passphrase = _resolve_passphrase(
-        passphrase, passphrase_stdin, passphrase_prompt
+    explicit_passphrase = (
+        passphrase is not None or passphrase_stdin or passphrase_prompt
     )
     if is_v2_key_bundle_file(signing_key):
+        resolved_passphrase = _resolve_passphrase(
+            passphrase, passphrase_stdin, passphrase_prompt, allow_env=True
+        )
         try:
             sender_identity = Identity.load_private(signing_key, passphrase=resolved_passphrase)
             qg = QubitGuard(profile='auto')
@@ -576,7 +625,7 @@ def sign(
             raise click.ClickException(f"Error signing: {exc}")
         return
 
-    if profile is not None or resolved_passphrase is not None:
+    if profile is not None or explicit_passphrase:
         raise click.ClickException(
             "Legacy v1 signing does not support --profile/--passphrase; use a v2 .qgk key bundle"
         )
@@ -697,7 +746,11 @@ def inspect(packet_file, as_json, packet_type):
 def export_keys(output_file, key_dir, export_format):
     """Export your public keys to a file for sharing."""
     key_dir = Path(key_dir)
-    recover_pending_keypair_rotation(key_dir)
+    if _is_managed_keypair_dir(key_dir):
+        try:
+            recover_pending_keypair_rotation(key_dir)
+        except KeypairRotationError as exc:
+            raise click.ClickException(str(exc))
 
     legacy_kyber = key_dir / 'kyber_public_key.bin'
     legacy_dilithium = key_dir / 'dilithium_public_key.bin'
@@ -737,7 +790,14 @@ def export_keys(output_file, key_dir, export_format):
             raise click.ClickException(f"No QubitGuard public keys found in {key_dir}")
 
     if use_v2:
-        bundle = PublicKeyBundle.load(v2_public)
+        try:
+            bundle = (
+                load_managed_public_bundle(key_dir)
+                if _is_managed_keypair_dir(key_dir)
+                else PublicKeyBundle.load(v2_public)
+            )
+        except KeypairRotationError as exc:
+            raise click.ClickException(str(exc))
         bundle.save(output_file)
         click.echo(f"✅ Public keys exported to: {output_file}")
         click.echo(f"   👤 Owner: {bundle.owner}")

@@ -12,8 +12,10 @@ Provides:
 
 import base64
 import datetime
+import hashlib
 import json
 import os
+import re
 import struct
 import tempfile
 from contextlib import contextmanager
@@ -76,22 +78,58 @@ _SCRYPT_P_MAX = 8
 _SCRYPT_MEMORY_MAX = 256 * 1024 * 1024
 
 
+_PRIV_TMP_RE = re.compile(r"^\.private\.qgk\.[^/\\]+\.tmp$")
+_PUB_TMP_RE = re.compile(r"^\.public\.qgk\.[^/\\]+\.tmp$")
+_PRIV_BAK_RE = re.compile(r"^\.private\.qgk\.[^/\\]+\.bak$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_RESERVED_KEYPAIR_FILES = frozenset(
+    {"public.qgk", "private.qgk", KEYPAIR_LOCK_FILENAME, KEYPAIR_JOURNAL_FILENAME}
+)
+
+
+class KeypairRotationError(RuntimeError):
+    """Raised when a v2 keypair rotation journal is corrupt or unrecoverable."""
+
+
 def _remove_file_quietly(path: Optional[Path]) -> None:
     if path is None:
         return
     try:
+        if path.is_symlink():
+            return
         path.unlink()
     except OSError:
         pass
 
 
-def _safe_dir_child(directory: Path, name: Optional[str]) -> Optional[Path]:
-    """Validate that *name* is a direct filename inside *directory* (no traversal)."""
-    if not isinstance(name, str) or not name:
-        return None
-    if name in (".", "..") or Path(name).name != name:
-        return None
-    return directory / name
+def _validate_rotation_artifact(
+    directory: Path,
+    name: object,
+    pattern: re.Pattern,
+    role: str,
+    *,
+    allow_none: bool = False,
+) -> Optional[Path]:
+    """Validate that *name* matches the exact staging/backup filename rule for *role*."""
+    if name is None:
+        if allow_none:
+            return None
+        raise KeypairRotationError(f"Rotation journal missing required '{role}' artifact")
+    if (
+        not isinstance(name, str)
+        or name in _RESERVED_KEYPAIR_FILES
+        or Path(name).name != name
+        or not pattern.match(name)
+    ):
+        raise KeypairRotationError(
+            f"Rotation journal contains invalid '{role}' artifact name: {name!r}"
+        )
+    candidate = directory / name
+    if candidate.is_symlink():
+        raise KeypairRotationError(
+            f"Rotation journal '{role}' artifact must not be a symlink: {candidate}"
+        )
+    return candidate
 
 
 def _write_json_atomic(target: Path, data: dict, mode: int = 0o600) -> None:
@@ -148,32 +186,98 @@ def _recover_pending_rotation_locked(directory: Path) -> bool:
     journal_path = directory / KEYPAIR_JOURNAL_FILENAME
     if not journal_path.exists():
         return False
+    if journal_path.is_symlink():
+        raise KeypairRotationError(
+            f"Rotation journal at {journal_path} must not be a symlink"
+        )
 
     try:
         journal = json.loads(journal_path.read_text(encoding="utf-8"))
         if not isinstance(journal, dict):
             raise ValueError("rotation journal is not a JSON object")
     except Exception as exc:
-        raise RuntimeError(
+        raise KeypairRotationError(
             f"Corrupted keypair rotation journal at {journal_path}; "
             "resolve or remove it after verifying keypair consistency"
         ) from exc
 
-    priv_target = directory / "private.qgk"
-    priv_tmp = _safe_dir_child(directory, journal.get("priv_tmp"))
-    pub_tmp = _safe_dir_child(directory, journal.get("pub_tmp"))
-    priv_backup = _safe_dir_child(directory, journal.get("priv_backup"))
-    had_existing_priv = bool(journal.get("had_existing_priv", False))
+    if journal.get("version") != 1:
+        raise KeypairRotationError(
+            f"Unsupported keypair rotation journal version at {journal_path}: "
+            f"{journal.get('version')!r}"
+        )
 
-    priv_tmp_exists = priv_tmp is not None and priv_tmp.exists()
-    pub_tmp_exists = pub_tmp is not None and pub_tmp.exists()
+    had_existing_priv = journal.get("had_existing_priv")
+    if not isinstance(had_existing_priv, bool):
+        raise KeypairRotationError(
+            f"Invalid 'had_existing_priv' flag in rotation journal at {journal_path}"
+        )
+
+    priv_tmp = _validate_rotation_artifact(
+        directory, journal.get("priv_tmp"), _PRIV_TMP_RE, "priv_tmp"
+    )
+    pub_tmp = _validate_rotation_artifact(
+        directory, journal.get("pub_tmp"), _PUB_TMP_RE, "pub_tmp"
+    )
+    priv_backup = _validate_rotation_artifact(
+        directory,
+        journal.get("priv_backup"),
+        _PRIV_BAK_RE,
+        "priv_backup",
+        allow_none=not had_existing_priv,
+    )
+    if not had_existing_priv and priv_backup is not None:
+        raise KeypairRotationError(
+            f"Rotation journal at {journal_path} specifies 'priv_backup' with had_existing_priv=False"
+        )
+
+    original_priv_sha256 = journal.get("original_priv_sha256")
+    if had_existing_priv:
+        if not isinstance(original_priv_sha256, str) or not _SHA256_HEX_RE.match(
+            original_priv_sha256
+        ):
+            raise KeypairRotationError(
+                f"Rotation journal at {journal_path} missing valid 'original_priv_sha256'"
+            )
+    elif original_priv_sha256 is not None:
+        raise KeypairRotationError(
+            f"Rotation journal at {journal_path} specifies 'original_priv_sha256' with had_existing_priv=False"
+        )
+
+    artifact_paths = [p for p in (priv_tmp, pub_tmp, priv_backup) if p is not None]
+    if len(set(artifact_paths)) != len(artifact_paths):
+        raise KeypairRotationError(
+            f"Rotation journal at {journal_path} contains duplicate artifact paths"
+        )
+
+    priv_target = directory / "private.qgk"
+    priv_tmp_exists = priv_tmp.exists()
+    pub_tmp_exists = pub_tmp.exists()
 
     if pub_tmp_exists and not priv_tmp_exists:
         # Interrupted AFTER replacing private.qgk and BEFORE replacing public.qgk.
-        # Restore the prior private bundle (or remove the unpaired new private key).
-        if priv_backup is not None and priv_backup.exists():
-            os.replace(priv_backup, priv_target)
-        elif not had_existing_priv and priv_target.exists():
+        # Restore the prior private bundle (or confirm it is already back in place).
+        if had_existing_priv:
+            if priv_backup is None:
+                raise KeypairRotationError(
+                    f"Rotation journal at {journal_path} missing 'priv_backup'"
+                )
+            if priv_backup.exists():
+                os.replace(priv_backup, priv_target)
+            else:
+                restored_ok = (
+                    priv_target.exists()
+                    and not priv_target.is_symlink()
+                    and hashlib.sha256(priv_target.read_bytes()).hexdigest()
+                    == original_priv_sha256
+                )
+                if not restored_ok:
+                    raise KeypairRotationError(
+                        f"Unresolved interrupted keypair rotation in {directory}: "
+                        f"backup {priv_backup.name} is missing and live private.qgk "
+                        "does not match the original private bundle"
+                    )
+        elif priv_target.exists() and not priv_target.is_symlink():
             priv_target.unlink()
         _remove_file_quietly(pub_tmp)
     elif not pub_tmp_exists and not priv_tmp_exists:
@@ -189,13 +293,37 @@ def _recover_pending_rotation_locked(directory: Path) -> bool:
     return True
 
 
+def _is_managed_keypair_dir(directory: Path) -> bool:
+    """Return True if *directory* appears to be a locally managed v2 keypair directory."""
+    return (
+        (directory / KEYPAIR_LOCK_FILENAME).exists()
+        or (directory / "private.qgk").exists()
+    )
+
+
 def recover_pending_keypair_rotation(directory: Union[str, Path]) -> bool:
-    """Recover any interrupted v2 keypair rotation in *directory* before reading keys."""
+    """Recover any interrupted v2 keypair rotation in a managed keypair *directory*."""
     dir_path = Path(directory)
     if not (dir_path / KEYPAIR_JOURNAL_FILENAME).exists():
         return False
     with keypair_lock(dir_path):
         return _recover_pending_rotation_locked(dir_path)
+
+
+def load_managed_public_bundle(directory: Union[str, Path]) -> "PublicKeyBundle":
+    """Load ``public.qgk`` from a locally managed keypair directory under the rotation lock."""
+    dir_path = Path(directory)
+    target = dir_path / "public.qgk"
+    if (
+        (dir_path / KEYPAIR_JOURNAL_FILENAME).exists()
+        or (dir_path / KEYPAIR_LOCK_FILENAME).exists()
+    ):
+        with keypair_lock(dir_path):
+            _recover_pending_rotation_locked(dir_path)
+            raw_text = target.read_text(encoding="utf-8")
+    else:
+        raw_text = target.read_text(encoding="utf-8")
+    return PublicKeyBundle.from_json(raw_text)
 
 
 def _b64e(data: bytes) -> str:
@@ -390,10 +518,9 @@ class PublicKeyBundle:
 
     @classmethod
     def load(cls, path: Union[str, Path]) -> "PublicKeyBundle":
-        target = Path(path)
-        if target.name == "public.qgk":
-            recover_pending_keypair_rotation(target.parent)
-        return cls.from_json(target.read_text(encoding="utf-8"))
+        # Standalone public bundle loads are strictly read-only and never execute
+        # recovery journals in potentially untrusted peer directories.
+        return cls.from_json(Path(path).read_text(encoding="utf-8"))
 
 
 @dataclass
@@ -530,9 +657,16 @@ class Identity:
         cls, path: Union[str, Path], passphrase: Optional[str] = None
     ) -> "Identity":
         target = Path(path)
-        if target.name == "private.qgk":
-            recover_pending_keypair_rotation(target.parent)
-        data = json.loads(target.read_text(encoding="utf-8"))
+        if target.name == "private.qgk" and (
+            (target.parent / KEYPAIR_JOURNAL_FILENAME).exists()
+            or (target.parent / KEYPAIR_LOCK_FILENAME).exists()
+        ):
+            with keypair_lock(target.parent):
+                _recover_pending_rotation_locked(target.parent)
+                raw_text = target.read_text(encoding="utf-8")
+        else:
+            raw_text = target.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
         return cls.from_private_dict(data, passphrase=passphrase)
 
 
@@ -700,8 +834,12 @@ class QubitGuard:
         self,
         profile: str = "high",
         registry: Optional[CipherSuiteRegistry] = None,
+        *,
+        allow_ephemeral_frodo: bool = False,
     ):
-        self.registry = registry or CipherSuiteRegistry()
+        self.registry = registry or CipherSuiteRegistry(
+            allow_ephemeral_frodo=allow_ephemeral_frodo
+        )
         normalized = profile.strip().lower()
         # Validate profile early so typos fail fast. Allow signature-only environments.
         try:
@@ -853,7 +991,7 @@ class QubitGuard:
 
         suite_id, _flags = struct.unpack("!HB", packet[4:7])
         suite = self.registry.get_by_id(suite_id)
-        if not self.registry.is_suite_supported(suite):
+        if not self.registry.is_suite_supported(suite, for_decryption=True):
             raise ValueError(
                 f"Cipher suite '{suite.name}' (0x{suite_id:04x}) is not supported locally"
             )
@@ -914,7 +1052,7 @@ class QubitGuard:
             recipient_private_keys=recipient_identity.kem_private_keys,
             recipient_public_keys=recipient_identity.public_bundle.kem_public_keys,
             salt=salt,
-            provider_map=self.registry.kem_provider_map(suite),
+            provider_map=self.registry.kem_provider_map(suite, for_decryption=True),
         )
 
         # 3. Decrypt and verify AES-256-GCM tag + header AAD.

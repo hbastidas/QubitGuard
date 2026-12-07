@@ -33,14 +33,19 @@ def _len_prefixed(data: bytes) -> bytes:
 # ---------------------------------------------------------------------------
 
 def _resolve_kem_provider_name(
-    algorithm: str, provider_algorithm: Optional[str] = None
+    algorithm: str,
+    provider_algorithm: Optional[str] = None,
+    *,
+    allow_ephemeral: bool = False,
 ) -> str:
     if provider_algorithm is not None:
         return provider_algorithm
     from .suites import CipherSuiteRegistry, KEM_WIRE_VARIANTS
 
     if algorithm in KEM_WIRE_VARIANTS:
-        resolved = CipherSuiteRegistry().resolve_kem_provider(algorithm)
+        resolved = CipherSuiteRegistry(
+            allow_ephemeral_frodo=allow_ephemeral
+        ).resolve_kem_provider(algorithm)
         if resolved is None:
             raise ValueError(f"KEM wire variant '{algorithm}' is not supported by local liboqs")
         return resolved
@@ -107,7 +112,9 @@ def kem_decapsulate(
         eph_pub = X25519PublicKey.from_public_bytes(ciphertext)
         return priv.exchange(eph_pub)
 
-    provider = _resolve_kem_provider_name(algorithm, provider_algorithm)
+    provider = _resolve_kem_provider_name(
+        algorithm, provider_algorithm, allow_ephemeral=True
+    )
     with OQS.KeyEncapsulation(provider, secret_key=recipient_private_key) as kem:
         return kem.decap_secret(ciphertext)
 

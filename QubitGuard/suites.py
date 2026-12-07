@@ -224,14 +224,14 @@ PROFILE_CANDIDATES = {
     "balanced": (SUITE_BALANCED, SUITE_BALANCED_FALLBACK),
     "high": (SUITE_HIGH, SUITE_HIGH_FALLBACK),
     "paranoid": (
-        SUITE_PARANOID,
         SUITE_PARANOID_SALTED_SLH_DSA,
+        SUITE_PARANOID,
         SUITE_PARANOID_SLH_DSA,
-        SUITE_PARANOID_FALLBACK,
         SUITE_PARANOID_FALLBACK_SALTED_SLH_DSA,
+        SUITE_PARANOID_FALLBACK,
         SUITE_PARANOID_FALLBACK_SLH_DSA,
-        SUITE_PARANOID_ARCHIVE,
         SUITE_PARANOID_ARCHIVE_SLH_DSA,
+        SUITE_PARANOID_ARCHIVE,
     ),
     "paranoid-archive": (
         SUITE_PARANOID_ARCHIVE,
@@ -251,6 +251,8 @@ class CipherSuiteRegistry:
         enabled_sigs: Optional[Iterable[str]] = None,
         suites: Sequence[CipherSuite] = ALL_SUITES,
         kem_ciphertext_lengths: Optional[Mapping[str, int]] = None,
+        *,
+        allow_ephemeral_frodo: bool = False,
     ):
         self._using_live_kems = enabled_kems is None
         self._enabled_kems: Set[str] = set(
@@ -262,7 +264,8 @@ class CipherSuiteRegistry:
         self._explicit_kem_ct_lengths: Optional[Dict[str, int]] = (
             dict(kem_ciphertext_lengths) if kem_ciphertext_lengths is not None else None
         )
-        self._kem_ct_len_cache: Dict[str, Optional[int]] = {}
+        self._allow_ephemeral_frodo = bool(allow_ephemeral_frodo)
+        self._kem_ct_len_cache: Dict[str, int] = {}
         self._suites_by_id = {s.suite_id: s for s in suites}
 
     def _get_provider_ciphertext_length(self, provider_name: str) -> Optional[int]:
@@ -281,7 +284,7 @@ class CipherSuiteRegistry:
                 with OQS.KeyEncapsulation(provider_name) as kem:
                     ct_len = int(kem.details["length_ciphertext"])
             except Exception:
-                ct_len = None
+                return None
         else:
             if provider_name.startswith("eFrodoKEM-1344-"):
                 ct_len = FRODO_1344_UNSALTED_CT_LEN
@@ -293,31 +296,52 @@ class CipherSuiteRegistry:
                         with OQS.KeyEncapsulation(provider_name) as kem:
                             ct_len = int(kem.details["length_ciphertext"])
                     except Exception:
-                        ct_len = FRODO_1344_UNSALTED_CT_LEN
+                        # Never infer or cache unsalted length for an ambiguous
+                        # FrodoKEM provider when probing fails; retry later.
+                        return None
 
-        self._kem_ct_len_cache[provider_name] = ct_len
+        if ct_len is not None:
+            self._kem_ct_len_cache[provider_name] = ct_len
         return ct_len
 
-    def resolve_kem_provider(self, kem_algorithm: str) -> Optional[str]:
-        """Map a canonical wire KEM name to the matching local liboqs mechanism name."""
+    def resolve_kem_provider(
+        self, kem_algorithm: str, *, allow_ephemeral: Optional[bool] = None
+    ) -> Optional[str]:
+        """Map a canonical wire KEM name to the matching local liboqs mechanism name.
+
+        On liboqs >= 0.16, ``eFrodoKEM-1344-*`` is bounded to < 256 ciphertexts per
+        keypair and is excluded from automatic selection for reusable identities
+        unless *allow_ephemeral* (or ``allow_ephemeral_frodo=True``) is explicitly
+        enabled, while remaining available for decryption compatibility.
+        """
         if kem_algorithm in CLASSICAL_KEMS:
             return kem_algorithm
         if kem_algorithm not in KEM_WIRE_VARIANTS:
             return kem_algorithm if kem_algorithm in self._enabled_kems else None
 
+        ephemeral_ok = (
+            self._allow_ephemeral_frodo if allow_ephemeral is None else allow_ephemeral
+        )
         candidates, expected_ct_len = KEM_WIRE_VARIANTS[kem_algorithm]
         for provider_name in candidates:
             if provider_name not in self._enabled_kems:
+                continue
+            if provider_name.startswith("eFrodoKEM-") and not ephemeral_ok:
                 continue
             if self._get_provider_ciphertext_length(provider_name) == expected_ct_len:
                 return provider_name
         return None
 
-    def kem_provider_map(self, suite: CipherSuite) -> Dict[str, str]:
+    def kem_provider_map(
+        self, suite: CipherSuite, *, for_decryption: bool = False
+    ) -> Dict[str, str]:
         """Return ``{wire_kem_name: local_provider_name}`` for all KEMs in *suite*."""
         mapping: Dict[str, str] = {}
+        allow_ephemeral = True if for_decryption else None
         for kem_alg in suite.kems:
-            provider = self.resolve_kem_provider(kem_alg)
+            provider = self.resolve_kem_provider(
+                kem_alg, allow_ephemeral=allow_ephemeral
+            )
             if provider is None:
                 raise ValueError(
                     f"KEM '{kem_alg}' required by suite '{suite.name}' "
@@ -326,7 +350,9 @@ class CipherSuiteRegistry:
             mapping[kem_alg] = provider
         return mapping
 
-    def is_suite_supported(self, suite: CipherSuite) -> bool:
+    def is_suite_supported(
+        self, suite: CipherSuite, *, for_decryption: bool = False
+    ) -> bool:
         """Return True iff *suite* is registered, PQ-safe, and locally enabled."""
         registered = self._suites_by_id.get(suite.suite_id)
         if registered is None or registered != suite:
@@ -334,7 +360,11 @@ class CipherSuiteRegistry:
         if not suite.pq_kems or not suite.pq_signatures:
             # Never allow a classical-only suite.
             return False
-        kems_ok = all(self.resolve_kem_provider(k) is not None for k in suite.pq_kems)
+        allow_ephemeral = True if for_decryption else None
+        kems_ok = all(
+            self.resolve_kem_provider(k, allow_ephemeral=allow_ephemeral) is not None
+            for k in suite.pq_kems
+        )
         sigs_ok = all(s in self._enabled_sigs for s in suite.pq_signatures)
         return kems_ok and sigs_ok
 

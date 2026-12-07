@@ -29,7 +29,7 @@ Run `qubitguard profiles` to see the exact algorithms resolved on your local `li
 
 > **No silent downgrade**: if the local `liboqs` build lacks an algorithm for a profile, QubitGuard only falls back within the same post-quantum security guarantee and never downgrades silently to classical-only cryptography. Recipient key bundles also enforce their declared `supported_suites` policy on decryption.
 
-Paranoid suites also have SLH-DSA variants for builds that enable them, with distinct wire suite IDs for unsalted (`eFrodoKEM` / liboqs ≤ 0.15 `FrodoKEM`) and salted (liboqs ≥ 0.16 `FrodoKEM`) variants. Explicit `paranoid-archive` key generation requires a supported suite with Classic McEliece.
+Paranoid suites also have SLH-DSA variants for builds that enable them, with distinct wire suite IDs for unsalted (`eFrodoKEM` / liboqs ≤ 0.15 `FrodoKEM`) and salted (liboqs ≥ 0.16 `FrodoKEM`) variants. On liboqs ≥ 0.16, salted FrodoKEM is preferred for reusable identities; ephemeral `eFrodoKEM` stays excluded from automatic selection unless `allow_ephemeral_frodo=True` is explicitly enabled, while remaining readable for decryption compatibility. Explicit `paranoid-archive` key generation requires a supported suite with Classic McEliece.
 
 ## Installation
 
@@ -138,7 +138,7 @@ assert plaintext == b"Secret message protected across multiple cryptographic fam
 ## CLI Reference
 
 - `qubitguard profiles` — list supported security profiles and resolved algorithms.
-- `qubitguard genkeys -o <dir> [--profile <profile>] [--passphrase-prompt | --passphrase-stdin | --passphrase <pass>] [--owner <name>]` — generate key bundles (also generates legacy `v1` `.bin` files when called without `--profile`/passphrase options; reads `QUBITGUARD_PASSPHRASE` env var).
+- `qubitguard genkeys -o <dir> [--profile <profile>] [--passphrase-prompt | --passphrase-stdin | --passphrase <pass>] [--owner <name>]` — generate key bundles (also generates legacy `v1` `.bin` files when called without `--profile`/passphrase options **and** the installed `liboqs` enables both `Kyber512` and `Dilithium3`; reads `QUBITGUARD_PASSPHRASE` env var for v2).
 - `qubitguard encrypt <message> -k <recipient_public> -s <sender_private> [-o <file>] [--profile <profile>] [--archive] [--passphrase-prompt | --passphrase-stdin | --passphrase <pass>]` — encrypt and sign (auto-detects `v2` `.qgk` or legacy `v1` `.bin`).
 - `qubitguard decrypt <file> -k <recipient_private> -s <sender_public> [--passphrase-prompt | --passphrase-stdin | --passphrase <pass>]` — auto-detect `v1`/`v2` format, verify signatures, and decrypt.
 - `qubitguard sign <message> -s <sender_private> [-o <file>] [--profile <profile>] [--passphrase-prompt | --passphrase-stdin | --passphrase <pass>]` — create a detached signature.

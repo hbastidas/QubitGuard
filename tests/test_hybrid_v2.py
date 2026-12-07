@@ -1249,7 +1249,14 @@ def test_genkeys_serializes_concurrent_replacements(tmp_path, monkeypatch):
 
 
 def test_interrupted_rotation_recovered_before_opening_keypair(tmp_path):
-    from QubitGuard.hybrid import KEYPAIR_JOURNAL_FILENAME, recover_pending_keypair_rotation
+    import hashlib
+    from QubitGuard.hybrid import (
+        KEYPAIR_JOURNAL_FILENAME,
+        KEYPAIR_LOCK_FILENAME,
+        KeypairRotationError,
+        load_managed_public_bundle,
+        recover_pending_keypair_rotation,
+    )
 
     qg = QubitGuard(profile="balanced")
     sender = qg.generate_identity(owner="sender")
@@ -1261,11 +1268,13 @@ def test_interrupted_rotation_recovered_before_opening_keypair(tmp_path):
     key_dir.mkdir()
     original.save_public(key_dir / "public.qgk")
     original.save_private(key_dir / "private.qgk")
+    orig_priv_bytes = (key_dir / "private.qgk").read_bytes()
+    orig_priv_sha256 = hashlib.sha256(orig_priv_bytes).hexdigest()
     packet = qg.encrypt(b"secret for original", original.public_bundle, sender)
 
     # Emulate crashed mid-rotation state left on disk
     bak_path = key_dir / ".private.qgk.crash.bak"
-    bak_path.write_bytes((key_dir / "private.qgk").read_bytes())
+    bak_path.write_bytes(orig_priv_bytes)
     replacement.save_private(key_dir / "private.qgk")
     pub_tmp = key_dir / ".public.qgk.crash.tmp"
     replacement.save_public(pub_tmp)
@@ -1277,6 +1286,7 @@ def test_interrupted_rotation_recovered_before_opening_keypair(tmp_path):
                 "pub_tmp": pub_tmp.name,
                 "priv_backup": bak_path.name,
                 "had_existing_priv": True,
+                "original_priv_sha256": orig_priv_sha256,
             }
         ),
         encoding="utf-8",
@@ -1306,11 +1316,12 @@ def test_interrupted_rotation_recovered_before_opening_keypair(tmp_path):
                 "pub_tmp": ".public.qgk.after.tmp",
                 "priv_backup": leftover_bak.name,
                 "had_existing_priv": True,
+                "original_priv_sha256": orig_priv_sha256,
             }
         ),
         encoding="utf-8",
     )
-    assert PublicKeyBundle.load(committed_dir / "public.qgk").owner == "replacement"
+    assert load_managed_public_bundle(committed_dir).owner == "replacement"
     assert Identity.load_private(committed_dir / "private.qgk").public_bundle.owner == "replacement"
     assert not leftover_bak.exists()
     assert not (committed_dir / KEYPAIR_JOURNAL_FILENAME).exists()
@@ -1329,6 +1340,7 @@ def test_interrupted_rotation_recovered_before_opening_keypair(tmp_path):
                 "pub_tmp": init_pub_tmp.name,
                 "priv_backup": None,
                 "had_existing_priv": False,
+                "original_priv_sha256": None,
             }
         ),
         encoding="utf-8",
@@ -1338,12 +1350,146 @@ def test_interrupted_rotation_recovered_before_opening_keypair(tmp_path):
     assert not init_pub_tmp.exists()
     assert not (initial_dir / KEYPAIR_JOURNAL_FILENAME).exists()
 
+    # 4. Missing backup when live private.qgk does NOT match original hash must fail and keep journal;
+    #    once original private.qgk IS back in place (retry after post-restore crash), cleanup succeeds.
+    missing_bak_dir = tmp_path / "missing_backup"
+    missing_bak_dir.mkdir()
+    original.save_public(missing_bak_dir / "public.qgk")
+    replacement.save_private(missing_bak_dir / "private.qgk")
+    mb_pub_tmp = missing_bak_dir / ".public.qgk.mb.tmp"
+    replacement.save_public(mb_pub_tmp)
+    (missing_bak_dir / KEYPAIR_JOURNAL_FILENAME).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "priv_tmp": ".private.qgk.mb.tmp",
+                "pub_tmp": mb_pub_tmp.name,
+                "priv_backup": ".private.qgk.mb.bak",
+                "had_existing_priv": True,
+                "original_priv_sha256": orig_priv_sha256,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(KeypairRotationError, match="missing and live private.qgk does not match"):
+        Identity.load_private(missing_bak_dir / "private.qgk")
+    assert (missing_bak_dir / KEYPAIR_JOURNAL_FILENAME).exists()
+    assert mb_pub_tmp.exists()
+
+    # After original private.qgk is restored in place, retry finishes cleanup cleanly
+    (missing_bak_dir / "private.qgk").write_bytes(orig_priv_bytes)
+    assert Identity.load_private(missing_bak_dir / "private.qgk").public_bundle.owner == "original"
+    assert not (missing_bak_dir / KEYPAIR_JOURNAL_FILENAME).exists()
+    assert not mb_pub_tmp.exists()
+
+    # 5. Untrusted peer directory: PublicKeyBundle.load must be strictly read-only
+    #    and never execute an adjacent journal; recovery rejects journals naming live files.
+    peer_dir = tmp_path / "peer_share"
+    peer_dir.mkdir()
+    original.save_public(peer_dir / "public.qgk")
+    victim = peer_dir / "important.txt"
+    victim.write_text("do not delete", encoding="utf-8")
+    (peer_dir / KEYPAIR_JOURNAL_FILENAME).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "priv_tmp": "important.txt",
+                "pub_tmp": "public.qgk",
+                "priv_backup": None,
+                "had_existing_priv": False,
+                "original_priv_sha256": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_peer = PublicKeyBundle.load(peer_dir / "public.qgk")
+    assert loaded_peer.owner == "original"
+    assert victim.exists()
+    assert not (peer_dir / KEYPAIR_LOCK_FILENAME).exists()
+    with pytest.raises(KeypairRotationError, match="invalid 'priv_tmp' artifact name"):
+        recover_pending_keypair_rotation(peer_dir)
+    assert victim.exists()
+
+    # 6. Corrupt journal causes bare genkeys to FAIL (never treated as optional v2 skip)
+    corrupt_dir = tmp_path / "corrupt_journal"
+    corrupt_dir.mkdir()
+    (corrupt_dir / KEYPAIR_JOURNAL_FILENAME).write_text("{not valid json", encoding="utf-8")
+    res_corrupt = CliRunner().invoke(cli, ["genkeys", "-o", str(corrupt_dir)])
+    assert res_corrupt.exit_code != 0
+    assert "None" not in res_corrupt.output
+    assert "Corrupted keypair rotation journal" in res_corrupt.output
+
+
+def test_private_bundle_load_holds_rotation_lock_during_read(tmp_path, monkeypatch):
+    from QubitGuard.cli import _stage_and_save_v2_keypair
+    from QubitGuard.hybrid import KEYPAIR_LOCK_FILENAME
+
+    qg = QubitGuard(profile="balanced")
+    first = qg.generate_identity(owner="first")
+    second = qg.generate_identity(owner="second")
+    _stage_and_save_v2_keypair(first, tmp_path)
+    assert (tmp_path / KEYPAIR_LOCK_FILENAME).exists()
+
+    first_replaced_private = Event()
+    reader_attempting_lock = Event()
+    finish_writer = Event()
+    real_replace = os.replace
+
+    def pause_mid_rotation(src, dst):
+        real_replace(src, dst)
+        if Path(dst).name == "private.qgk" and not first_replaced_private.is_set():
+            first_replaced_private.set()
+            assert finish_writer.wait(5)
+
+    monkeypatch.setattr(os, "replace", pause_mid_rotation)
+
+    if os.name == "nt":
+        import msvcrt
+
+        real_locking = msvcrt.locking
+
+        def track_lock(fd, mode, nbytes):
+            if mode == msvcrt.LK_LOCK and first_replaced_private.is_set():
+                reader_attempting_lock.set()
+            return real_locking(fd, mode, nbytes)
+
+        monkeypatch.setattr(msvcrt, "locking", track_lock)
+    else:
+        import fcntl
+
+        real_flock = fcntl.flock
+
+        def track_lock(fd, operation):
+            if operation == fcntl.LOCK_EX and first_replaced_private.is_set():
+                reader_attempting_lock.set()
+            return real_flock(fd, operation)
+
+        monkeypatch.setattr(fcntl, "flock", track_lock)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writer_fut = pool.submit(_stage_and_save_v2_keypair, second, tmp_path)
+        try:
+            assert first_replaced_private.wait(5)
+            reader_fut = pool.submit(Identity.load_private, tmp_path / "private.qgk")
+            assert reader_attempting_lock.wait(5)
+            with pytest.raises(TimeoutError):
+                reader_fut.result(timeout=0.2)
+        finally:
+            finish_writer.set()
+        writer_fut.result()
+        loaded = reader_fut.result()
+    assert loaded.public_bundle.owner == "second"
+    assert PublicKeyBundle.load(tmp_path / "public.qgk").owner == "second"
+
 
 def test_frodokem_cross_version_015_016_wire_variants_and_round_trip(monkeypatch):
     from QubitGuard import combiners as combiners_module
+    from QubitGuard import suites as suites_module
 
     # 1. Verify distinct suite IDs prevent 0.15 (21,632 B unsalted) and salted-only
-    #    0.16 (21,696 B salted) peers from falsely advertising a shared suite ID.
+    #    0.16 (21,696 B salted) peers from falsely advertising a shared suite ID,
+    #    and verify eFrodoKEM is excluded from automatic reusable selection on 0.16
+    #    unless allow_ephemeral_frodo=True, while remaining decryptable.
     reg_015 = CipherSuiteRegistry(
         enabled_kems={"ML-KEM-1024", "FrodoKEM-1344-SHAKE", "FrodoKEM-1344-AES"},
         enabled_sigs={"ML-DSA-87", "SLH_DSA_PURE_SHA2_256F", "SLH_DSA_PURE_SHAKE_256F"},
@@ -1360,7 +1506,7 @@ def test_frodokem_cross_version_015_016_wire_variants_and_round_trip(monkeypatch
             "FrodoKEM-1344-AES": FRODO_1344_SALTED_CT_LEN,
         },
     )
-    reg_016_both = CipherSuiteRegistry(
+    reg_016_both_default = CipherSuiteRegistry(
         enabled_kems={
             "ML-KEM-1024",
             "FrodoKEM-1344-SHAKE",
@@ -1376,6 +1522,17 @@ def test_frodokem_cross_version_015_016_wire_variants_and_round_trip(monkeypatch
             "eFrodoKEM-1344-AES": FRODO_1344_UNSALTED_CT_LEN,
         },
     )
+    reg_016_ephemeral_only = CipherSuiteRegistry(
+        enabled_kems={"ML-KEM-1024", "eFrodoKEM-1344-SHAKE"},
+        enabled_sigs={"ML-DSA-87", "SLH_DSA_PURE_SHA2_256F"},
+        kem_ciphertext_lengths={"eFrodoKEM-1344-SHAKE": FRODO_1344_UNSALTED_CT_LEN},
+    )
+    reg_016_ephemeral_optin = CipherSuiteRegistry(
+        enabled_kems={"ML-KEM-1024", "eFrodoKEM-1344-SHAKE"},
+        enabled_sigs={"ML-DSA-87", "SLH_DSA_PURE_SHA2_256F"},
+        kem_ciphertext_lengths={"eFrodoKEM-1344-SHAKE": FRODO_1344_UNSALTED_CT_LEN},
+        allow_ephemeral_frodo=True,
+    )
 
     assert reg_015.resolve_profile("paranoid") == SUITE_PARANOID_SLH_DSA
     assert reg_015.is_suite_supported(SUITE_PARANOID_SALTED_SLH_DSA) is False
@@ -1390,28 +1547,73 @@ def test_frodokem_cross_version_015_016_wire_variants_and_round_trip(monkeypatch
     )
     assert reg_016_salted_only.resolve_kem_provider("FrodoKEM-1344-SHAKE-salted") == "FrodoKEM-1344-SHAKE"
 
-    assert reg_016_both.resolve_profile("paranoid") == SUITE_PARANOID_SALTED_SLH_DSA
-    assert reg_016_both.is_suite_supported(SUITE_PARANOID_SLH_DSA) is True
-    assert reg_016_both.resolve_kem_provider("FrodoKEM-1344-SHAKE") == "eFrodoKEM-1344-SHAKE"
-    assert reg_016_both.resolve_kem_provider("FrodoKEM-1344-SHAKE-salted") == "FrodoKEM-1344-SHAKE"
+    # On 0.16 with both salted and eFrodoKEM: default prefers salted and excludes eFrodoKEM
+    # from reusable identity selection, while allowing decryption of incoming 0x0123 packets.
+    assert reg_016_both_default.resolve_profile("paranoid") == SUITE_PARANOID_SALTED_SLH_DSA
+    assert reg_016_both_default.is_suite_supported(SUITE_PARANOID_SLH_DSA) is False
+    assert reg_016_both_default.is_suite_supported(SUITE_PARANOID_SLH_DSA, for_decryption=True) is True
+    assert reg_016_both_default.resolve_kem_provider("FrodoKEM-1344-SHAKE") is None
+    assert reg_016_both_default.resolve_kem_provider("FrodoKEM-1344-SHAKE", allow_ephemeral=True) == "eFrodoKEM-1344-SHAKE"
+    assert reg_016_both_default.resolve_kem_provider("FrodoKEM-1344-SHAKE-salted") == "FrodoKEM-1344-SHAKE"
 
-    # 2. Cross-version round-trip: liboqs 0.15 peer ("FrodoKEM-1344-SHAKE" -> 21,632 B)
+    # An eFrodoKEM-only 0.16 build refuses automatic reusable paranoid generation
+    with pytest.raises(RuntimeError):
+        reg_016_ephemeral_only.resolve_profile("paranoid")
+    assert reg_016_ephemeral_only.is_suite_supported(SUITE_PARANOID_SLH_DSA, for_decryption=True) is True
+    assert reg_016_ephemeral_optin.resolve_profile("paranoid") == SUITE_PARANOID_SLH_DSA
+    assert reg_016_ephemeral_optin.resolve_kem_provider("FrodoKEM-1344-SHAKE") == "eFrodoKEM-1344-SHAKE"
+
+    # 2. Failed length probe on an ambiguous bare FrodoKEM provider must NOT be cached
+    #    as unsalted; retrying once the probe succeeds must classify it accurately.
+    probe_attempts = []
+
+    class TransientProbeOQS:
+        @staticmethod
+        def KeyEncapsulation(alg):
+            probe_attempts.append(alg)
+            if len(probe_attempts) == 1:
+                raise RuntimeError("transient probe failure")
+
+            class _FakeSaltedKem:
+                details = {"length_ciphertext": FRODO_1344_SALTED_CT_LEN}
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            return _FakeSaltedKem()
+
+    monkeypatch.setattr(suites_module, "OQS", TransientProbeOQS)
+    reg_ambiguous = CipherSuiteRegistry(
+        enabled_kems={"ML-KEM-1024", "FrodoKEM-1344-SHAKE"},
+        enabled_sigs={"ML-DSA-87", "SLH_DSA_PURE_SHA2_256F"},
+    )
+    assert reg_ambiguous.is_suite_supported(SUITE_PARANOID_SLH_DSA) is False
+    assert reg_ambiguous.is_suite_supported(SUITE_PARANOID_SALTED_SLH_DSA) is True
+    assert reg_ambiguous.is_suite_supported(SUITE_PARANOID_SLH_DSA) is False
+    monkeypatch.setattr(suites_module, "OQS", oqs)
+
+    # 3. Cross-version round-trip: liboqs 0.15 peer ("FrodoKEM-1344-SHAKE" -> 21,632 B)
     #    interoperates with liboqs 0.16 peer ("eFrodoKEM-1344-SHAKE" -> 21,632 B)
     #    over shared suite 0x0123 using the canonical wire transcript name.
     enabled_live_kems = set(oqs.get_enabled_kem_mechanisms())
     enabled_live_sigs = set(oqs.get_enabled_sig_mechanisms())
-    live_frodo_unsalted = (
-        "eFrodoKEM-1344-SHAKE"
-        if "eFrodoKEM-1344-SHAKE" in enabled_live_kems
-        else ("FrodoKEM-1344-SHAKE" if "FrodoKEM-1344-SHAKE" in enabled_live_kems else None)
-    )
+    live_frodo_unsalted = None
+    for candidate in ("eFrodoKEM-1344-SHAKE", "FrodoKEM-1344-SHAKE"):
+        if candidate in enabled_live_kems:
+            with oqs.KeyEncapsulation(candidate) as probe_kem:
+                if int(probe_kem.details["length_ciphertext"]) == FRODO_1344_UNSALTED_CT_LEN:
+                    live_frodo_unsalted = candidate
+                    break
     live_sig_backend = (
         "SLH_DSA_PURE_SHA2_256F"
         if "SLH_DSA_PURE_SHA2_256F" in enabled_live_sigs
         else ("SPHINCS+-SHA2-256f-simple" if "SPHINCS+-SHA2-256f-simple" in enabled_live_sigs else None)
     )
     if live_frodo_unsalted is None or "ML-KEM-1024" not in enabled_live_kems or live_sig_backend is None:
-        pytest.skip("Requires local FrodoKEM-1344-SHAKE, ML-KEM-1024, and hash-based signature")
+        pytest.skip("Requires local unsalted (21,632 B) FrodoKEM-1344-SHAKE, ML-KEM-1024, and hash-based signature")
 
     real_kem_cls = oqs.KeyEncapsulation
     real_sig_cls = oqs.Signature
@@ -1433,35 +1635,34 @@ def test_frodokem_cross_version_015_016_wire_variants_and_round_trip(monkeypatch
 
     monkeypatch.setattr(combiners_module, "OQS", CrossVersionOQS)
 
-    # Construct 0.15 peer (only 0x0123 via "FrodoKEM-1344-SHAKE") and 0.16 peer
-    # (0x0143 + 0x0123 where 0x0123 maps to provider "eFrodoKEM-1344-SHAKE").
+    # 0.15 peer ("FrodoKEM-1344-SHAKE") and 0.16 bounded-use opt-in peer ("eFrodoKEM-1344-SHAKE"),
+    # plus a default 0.16 peer (allow_ephemeral_frodo=False) verifying decryption compatibility.
     qg_015 = QubitGuard(profile="paranoid", registry=reg_015)
-    qg_016 = QubitGuard(
-        profile="auto",
-        registry=CipherSuiteRegistry(
-            enabled_kems={"ML-KEM-1024", "eFrodoKEM-1344-SHAKE"},
-            enabled_sigs={"ML-DSA-87", "SLH_DSA_PURE_SHA2_256F"},
-            kem_ciphertext_lengths={"eFrodoKEM-1344-SHAKE": FRODO_1344_UNSALTED_CT_LEN},
-        ),
-    )
+    qg_016_optin = QubitGuard(profile="auto", registry=reg_016_ephemeral_optin)
+    qg_016_decrypt_only = QubitGuard(profile="high", registry=reg_016_ephemeral_only)
 
     peer_015 = qg_015.generate_identity(owner="peer-015")
-    peer_016 = qg_016.generate_identity(owner="peer-016", profile="paranoid")
+    peer_016 = qg_016_optin.generate_identity(owner="peer-016", profile="paranoid")
     assert peer_015.public_bundle.default_suite_id == SUITE_PARANOID_SLH_DSA.suite_id
     assert peer_016.public_bundle.default_suite_id == SUITE_PARANOID_SLH_DSA.suite_id
 
     observed_kem_providers.clear()
     pkt_15_to_16 = qg_015.encrypt(b"hello from 0.15", peer_016.public_bundle, peer_015)
     assert "FrodoKEM-1344-SHAKE" in observed_kem_providers
-    assert qg_016.inspect(pkt_15_to_16)["suite"]["suite_id_int"] == SUITE_PARANOID_SLH_DSA.suite_id
+    meta_15_to_16 = qg_016_optin.inspect(pkt_15_to_16)
+    assert meta_15_to_16["suite"]["suite_id_int"] == SUITE_PARANOID_SLH_DSA.suite_id
+    assert meta_15_to_16["kem_ciphertext_sizes"][2] == FRODO_1344_UNSALTED_CT_LEN
 
+    # Default 0.16 peer (without allow_ephemeral_frodo) can still decrypt compatibility packet
     observed_kem_providers.clear()
-    assert qg_016.decrypt(pkt_15_to_16, peer_016, peer_015.public_bundle) == b"hello from 0.15"
+    assert qg_016_decrypt_only.decrypt(pkt_15_to_16, peer_016, peer_015.public_bundle) == b"hello from 0.15"
     assert "eFrodoKEM-1344-SHAKE" in observed_kem_providers
 
     observed_kem_providers.clear()
-    pkt_16_to_15 = qg_016.encrypt(b"hello from 0.16", peer_015.public_bundle, peer_016)
+    pkt_16_to_15 = qg_016_optin.encrypt(b"hello from 0.16", peer_015.public_bundle, peer_016)
     assert "eFrodoKEM-1344-SHAKE" in observed_kem_providers
+    meta_16_to_15 = qg_015.inspect(pkt_16_to_15)
+    assert meta_16_to_15["kem_ciphertext_sizes"][2] == FRODO_1344_UNSALTED_CT_LEN
 
     observed_kem_providers.clear()
     assert qg_015.decrypt(pkt_16_to_15, peer_015, peer_016.public_bundle) == b"hello from 0.16"
@@ -1469,6 +1670,8 @@ def test_frodokem_cross_version_015_016_wire_variants_and_round_trip(monkeypatch
 
 
 def test_cli_secure_passphrase_inputs_and_post_commit_legacy_error(tmp_path, monkeypatch):
+    from QubitGuard import cli as cli_module
+
     runner = CliRunner()
     alice_dir = tmp_path / "alice"
     bob_dir = tmp_path / "bob"
@@ -1564,12 +1767,90 @@ def test_cli_secure_passphrase_inputs_and_post_commit_legacy_error(tmp_path, mon
     assert res_ver.exit_code == 0, res_ver.output
     assert "Valid signature" in res_ver.output
 
-    # 5. If legacy .bin write fails AFTER v2 commit in default genkeys, report committed v2 paths
+    # 5. Ambient QUBITGUARD_PASSPHRASE envvar must NOT break legacy v1 encrypt/decrypt/sign
+    if (
+        "Kyber512" in oqs.get_enabled_kem_mechanisms()
+        and "Dilithium3" in oqs.get_enabled_sig_mechanisms()
+    ):
+        v1_dir = tmp_path / "v1_env_compat"
+        v1_dir.mkdir()
+        cm = CryptoManager()
+        k_priv, k_pub = cm.generate_key_exchange_pair()
+        s_priv, s_pub = cm.generate_signing_pair()
+        (v1_dir / "kyber_private_key.bin").write_bytes(k_priv)
+        (v1_dir / "kyber_public_key.bin").write_bytes(k_pub)
+        (v1_dir / "dilithium_private_key.bin").write_bytes(s_priv)
+        (v1_dir / "dilithium_public_key.bin").write_bytes(s_pub)
+
+        env_with_pw = {"QUBITGUARD_PASSPHRASE": "ambient-v2-secret"}
+        v1_enc = tmp_path / "v1_env.enc"
+        assert runner.invoke(
+            cli,
+            [
+                "encrypt",
+                "v1 ok with env",
+                "-k",
+                str(v1_dir / "kyber_public_key.bin"),
+                "-s",
+                str(v1_dir / "dilithium_private_key.bin"),
+                "-o",
+                str(v1_enc),
+            ],
+            env=env_with_pw,
+        ).exit_code == 0
+        v1_dec = runner.invoke(
+            cli,
+            [
+                "decrypt",
+                str(v1_enc),
+                "-k",
+                str(v1_dir / "kyber_private_key.bin"),
+                "-s",
+                str(v1_dir / "dilithium_public_key.bin"),
+            ],
+            env=env_with_pw,
+        )
+        assert v1_dec.exit_code == 0, v1_dec.output
+        assert "v1 ok with env" in v1_dec.output
+        v1_sig = tmp_path / "v1_env.sig"
+        assert runner.invoke(
+            cli,
+            [
+                "sign",
+                "v1 sign with env",
+                "-s",
+                str(v1_dir / "dilithium_private_key.bin"),
+                "-o",
+                str(v1_sig),
+            ],
+            env=env_with_pw,
+        ).exit_code == 0
+
+    # 6. If legacy key generation or .bin write fails AFTER v2 commit in bare genkeys,
+    #    v2 is still committed and its paths are reported (even if High is unavailable locally).
     if (
         "Kyber512" in oqs.get_enabled_kem_mechanisms()
         and "Dilithium3" in oqs.get_enabled_sig_mechanisms()
     ):
         import builtins
+
+        high_supported = True
+        try:
+            CipherSuiteRegistry().resolve_profile("high")
+        except RuntimeError:
+            high_supported = False
+
+        if not high_supported:
+            balanced_qg = QubitGuard(profile="balanced")
+
+            class ControlledV2QubitGuard:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def generate_identity(self, owner, profile):
+                    return balanced_qg.generate_identity(owner=owner, profile="balanced")
+
+            monkeypatch.setattr(cli_module, "QubitGuard", ControlledV2QubitGuard)
 
         real_open = builtins.open
         fail_dir = tmp_path / "legacy_fail"
@@ -1585,3 +1866,66 @@ def test_cli_secure_passphrase_inputs_and_post_commit_legacy_error(tmp_path, mon
         assert "Committed v2 keypair" in res_partial.output
         assert str(fail_dir / "public.qgk") in res_partial.output
         assert str(fail_dir / "private.qgk") in res_partial.output
+        monkeypatch.setattr(builtins, "open", real_open)
+
+        # Legacy keygen exception must also happen AFTER v2 commit and report v2 paths
+        fail_gen_dir = tmp_path / "legacy_keygen_fail"
+
+        def fail_legacy_keygen(self):
+            raise RuntimeError("simulated legacy keygen failure")
+
+        monkeypatch.setattr(cli_module.CryptoManager, "generate_key_exchange_pair", fail_legacy_keygen)
+        res_gen_partial = runner.invoke(cli, ["genkeys", "-o", str(fail_gen_dir)])
+        assert res_gen_partial.exit_code != 0
+        assert "Committed v2 keypair" in res_gen_partial.output
+        assert (fail_gen_dir / "public.qgk").exists()
+        assert (fail_gen_dir / "private.qgk").exists()
+
+
+def test_coarse_timestamp_filesystem_adjustment_escalates_or_fails(tmp_path, monkeypatch):
+    from QubitGuard.cli import _stage_and_save_v2_keypair
+
+    qg = QubitGuard(profile="balanced")
+    identity = qg.generate_identity(owner="coarse")
+    stale_bin = tmp_path / "kyber_public_key.bin"
+    stale_bin.write_bytes(b"stale")
+    base_ns = (stale_bin.stat().st_mtime_ns // 2_000_000_000) * 2_000_000_000 + 2_000_000_000
+    os.utime(stale_bin, ns=(base_ns, base_ns))
+
+    real_utime = os.utime
+    recorded_deltas = []
+
+    def fat_2s_utime(path, *, ns=None, **kwargs):
+        if ns is not None and Path(path).name.startswith(".public.qgk."):
+            atime_ns, mtime_ns = ns
+            recorded_deltas.append(mtime_ns - base_ns)
+            # Simulate 2-second FAT timestamp truncation
+            quantized = (mtime_ns // 2_000_000_000) * 2_000_000_000
+            return real_utime(path, ns=(atime_ns, quantized), **kwargs)
+        return real_utime(path, ns=ns, **kwargs) if ns is not None else real_utime(path, **kwargs)
+
+    monkeypatch.setattr(os, "utime", fat_2s_utime)
+    pub_path, _ = _stage_and_save_v2_keypair(
+        identity, tmp_path, ensure_newer_than=(stale_bin,)
+    )
+    assert pub_path.stat().st_mtime_ns > stale_bin.stat().st_mtime_ns
+    assert 2_000_000_000 in recorded_deltas
+
+    # If the filesystem refuses to advance mtime at all, rotation must fail cleanly
+    fail_dir = tmp_path / "stuck_mtime"
+    fail_dir.mkdir()
+    stuck_bin = fail_dir / "kyber_public_key.bin"
+    stuck_bin.write_bytes(b"stale")
+    future_ns = stuck_bin.stat().st_mtime_ns + 60_000_000_000
+    real_utime(stuck_bin, ns=(future_ns, future_ns))
+
+    def noop_utime(path, *, ns=None, **kwargs):
+        if Path(path).name.startswith(".public.qgk."):
+            return None
+        return real_utime(path, ns=ns, **kwargs) if ns is not None else real_utime(path, **kwargs)
+
+    monkeypatch.setattr(os, "utime", noop_utime)
+    with pytest.raises(OSError, match="strictly newer"):
+        _stage_and_save_v2_keypair(identity, fail_dir, ensure_newer_than=(stuck_bin,))
+    assert not (fail_dir / "public.qgk").exists()
+    assert not (fail_dir / "private.qgk").exists()
