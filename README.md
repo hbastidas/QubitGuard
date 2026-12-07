@@ -29,7 +29,7 @@ Run `qubitguard profiles` to see the exact algorithms resolved on your local `li
 
 > **No silent downgrade**: if the local `liboqs` build lacks an algorithm for a profile, QubitGuard only falls back within the same post-quantum security guarantee and never downgrades silently to classical-only cryptography. Recipient key bundles also enforce their declared `supported_suites` policy on decryption.
 
-Paranoid suites also have SLH-DSA variants for builds that enable them. Explicit `paranoid-archive` key generation requires a supported suite with Classic McEliece.
+Paranoid suites also have SLH-DSA variants for builds that enable them, with distinct wire suite IDs for unsalted (`eFrodoKEM` / liboqs ≤ 0.15 `FrodoKEM`) and salted (liboqs ≥ 0.16 `FrodoKEM`) variants. Explicit `paranoid-archive` key generation requires a supported suite with Classic McEliece.
 
 ## Installation
 
@@ -57,11 +57,11 @@ qubitguard profiles
 ### 2. Generate Unified Key Bundles (with Optional Passphrase Encryption)
 
 ```bash
-# Alice generates an adaptive multi-suite identity protected with a passphrase
-qubitguard genkeys --profile auto --passphrase "alice-secret" -o alice_keys
+# Alice generates an adaptive multi-suite identity protected with an interactive passphrase prompt
+qubitguard genkeys --profile auto --passphrase-prompt -o alice_keys
 
-# Bob generates a paranoid multi-family identity
-qubitguard genkeys --profile paranoid --passphrase "bob-secret" -o bob_keys
+# Bob generates a paranoid multi-family identity (or pipe passphrase via --passphrase-stdin / QUBITGUARD_PASSPHRASE)
+qubitguard genkeys --profile paranoid --passphrase-prompt -o bob_keys
 ```
 
 Each directory receives a single shareable `public.qgk` and a private `private.qgk` (stored with `0600` permissions).
@@ -73,7 +73,7 @@ Each directory receives a single shareable `public.qgk` and a private `private.q
 qubitguard encrypt "Hello Bob! Quantum-resistant multi-family message." \
     -k bob_keys/public.qgk \
     -s alice_keys/private.qgk \
-    --passphrase "alice-secret" \
+    --passphrase-prompt \
     -o message_to_bob.enc
 
 # Inspect packet metadata without keys or decryption
@@ -83,7 +83,7 @@ qubitguard inspect message_to_bob.enc
 qubitguard decrypt message_to_bob.enc \
     -k bob_keys/private.qgk \
     -s alice_keys/public.qgk \
-    --passphrase "bob-secret"
+    --passphrase-prompt
 ```
 
 ### 4. Detached Multi-Signatures
@@ -92,7 +92,7 @@ qubitguard decrypt message_to_bob.enc \
 # Sign with all signature algorithms in the identity's suite
 qubitguard sign "Authentic document from Alice" \
     -s alice_keys/private.qgk \
-    --passphrase "alice-secret" \
+    --passphrase-prompt \
     -o document.sig
 
 # Verify (requires ALL signatures in the suite to pass)
@@ -138,10 +138,10 @@ assert plaintext == b"Secret message protected across multiple cryptographic fam
 ## CLI Reference
 
 - `qubitguard profiles` — list supported security profiles and resolved algorithms.
-- `qubitguard genkeys -o <dir> [--profile <profile>] [--passphrase <pass>] [--owner <name>]` — generate key bundles (also generates legacy `v1` `.bin` files when called without `--profile`/`--passphrase`).
-- `qubitguard encrypt <message> -k <recipient_public> -s <sender_private> [-o <file>] [--profile <profile>] [--archive] [--passphrase <pass>]` — encrypt and sign (auto-detects `v2` `.qgk` or legacy `v1` `.bin`).
-- `qubitguard decrypt <file> -k <recipient_private> -s <sender_public> [--passphrase <pass>]` — auto-detect `v1`/`v2` format, verify signatures, and decrypt.
-- `qubitguard sign <message> -s <sender_private> [-o <file>] [--profile <profile>] [--passphrase <pass>]` — create a detached signature.
+- `qubitguard genkeys -o <dir> [--profile <profile>] [--passphrase-prompt | --passphrase-stdin | --passphrase <pass>] [--owner <name>]` — generate key bundles (also generates legacy `v1` `.bin` files when called without `--profile`/passphrase options; reads `QUBITGUARD_PASSPHRASE` env var).
+- `qubitguard encrypt <message> -k <recipient_public> -s <sender_private> [-o <file>] [--profile <profile>] [--archive] [--passphrase-prompt | --passphrase-stdin | --passphrase <pass>]` — encrypt and sign (auto-detects `v2` `.qgk` or legacy `v1` `.bin`).
+- `qubitguard decrypt <file> -k <recipient_private> -s <sender_public> [--passphrase-prompt | --passphrase-stdin | --passphrase <pass>]` — auto-detect `v1`/`v2` format, verify signatures, and decrypt.
+- `qubitguard sign <message> -s <sender_private> [-o <file>] [--profile <profile>] [--passphrase-prompt | --passphrase-stdin | --passphrase <pass>]` — create a detached signature.
 - `qubitguard verify <message> <sig_file> -k <sender_public>` — verify a detached signature (`v1` or `v2`).
 - `qubitguard inspect <file> [--json-output]` — inspect packet/signature version, profile, algorithms, and byte sizes without decrypting.
 - `qubitguard export-keys <output_file> --key-dir <dir>` — export public keys (`v2` `.qgk` or `v1` JSON).
@@ -178,7 +178,7 @@ python -m pytest tests/ -v
 
 ## Security Notes
 
-- Always protect private key bundles on disk with `--passphrase` / `passphrase=...` (AES-256-GCM with Argon2id or scrypt) or a Hardware Security Module (HSM).
+- Always protect private key bundles on disk with `--passphrase-prompt`, `--passphrase-stdin`, `QUBITGUARD_PASSPHRASE`, or `passphrase=...` (AES-256-GCM with Argon2id or scrypt) or a Hardware Security Module (HSM). Avoid passing secrets via `--passphrase` arguments on multi-user systems where process lists or command logs are visible.
 - Rotate identity keys periodically and protect audit log databases with backups and access controls.
 - Keep `liboqs`, `liboqs-python`, and `cryptography` up to date for side-channel and implementation fixes.
 

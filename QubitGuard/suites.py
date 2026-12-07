@@ -7,7 +7,7 @@ against the mechanisms enabled in the local ``liboqs`` installation.
 """
 
 from dataclasses import dataclass, replace
-from typing import Iterable, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, Mapping, Optional, Sequence, Set, Tuple
 import oqs as OQS
 
 
@@ -17,6 +17,33 @@ CLASSICAL_SIGS = frozenset({"Ed25519"})
 # Threshold (in bytes) above which the "auto" selector upgrades to paranoid
 # multi-family protection since PQ key/signature overhead becomes negligible.
 AUTO_PARANOID_PAYLOAD_THRESHOLD = 64 * 1024  # 64 KiB
+
+# FrodoKEM-1344 wire ciphertext lengths distinguish the unsalted (ephemeral)
+# variant (liboqs <= 0.15 "FrodoKEM-1344-*", liboqs >= 0.16 "eFrodoKEM-1344-*")
+# from the salted variant introduced under "FrodoKEM-1344-*" in liboqs 0.16.0.
+FRODO_1344_UNSALTED_CT_LEN = 21632
+FRODO_1344_SALTED_CT_LEN = 21696
+
+# Maps canonical QubitGuard wire/transcript KEM names to:
+#   (candidate_liboqs_provider_names, expected_ciphertext_length)
+KEM_WIRE_VARIANTS: Dict[str, Tuple[Tuple[str, ...], int]] = {
+    "FrodoKEM-1344-SHAKE": (
+        ("eFrodoKEM-1344-SHAKE", "FrodoKEM-1344-SHAKE"),
+        FRODO_1344_UNSALTED_CT_LEN,
+    ),
+    "FrodoKEM-1344-AES": (
+        ("eFrodoKEM-1344-AES", "FrodoKEM-1344-AES"),
+        FRODO_1344_UNSALTED_CT_LEN,
+    ),
+    "FrodoKEM-1344-SHAKE-salted": (
+        ("FrodoKEM-1344-SHAKE",),
+        FRODO_1344_SALTED_CT_LEN,
+    ),
+    "FrodoKEM-1344-AES-salted": (
+        ("FrodoKEM-1344-AES",),
+        FRODO_1344_SALTED_CT_LEN,
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -139,6 +166,9 @@ SUITE_PARANOID_FALLBACK = CipherSuite(
 )
 
 # SLH-DSA variants have distinct wire IDs from their SPHINCS+ counterparts.
+# Unsalted (21,632 B) and salted (21,696 B) FrodoKEM wire formats also carry
+# distinct suite IDs so liboqs 0.15 and 0.16 peers never negotiate incompatible
+# ciphertexts under a shared suite ID.
 SUITE_PARANOID_SLH_DSA = replace(
     SUITE_PARANOID, suite_id=0x0123, name="paranoid-slh-dsa-v2",
     signatures=("Ed25519", "SLH_DSA_PURE_SHA2_256F"),
@@ -154,6 +184,26 @@ SUITE_PARANOID_FALLBACK_SLH_DSA = replace(
     signatures=("Ed25519", "SLH_DSA_PURE_SHAKE_256F"),
     description=SUITE_PARANOID_FALLBACK.description.replace("SPHINCS+", "SLH-DSA"),
 )
+SUITE_PARANOID_SALTED_SLH_DSA = replace(
+    SUITE_PARANOID_SLH_DSA,
+    suite_id=0x0143,
+    name="paranoid-salted-slh-dsa-v2",
+    kems=("X25519", "ML-KEM-1024", "FrodoKEM-1344-SHAKE-salted"),
+    description=(
+        "Multi-family defense-in-depth (salted FrodoKEM + SLH-DSA): ECC + "
+        "ML-KEM-1024 + salted FrodoKEM-1344-SHAKE KEM and hash-based SLH-DSA signature"
+    ),
+)
+SUITE_PARANOID_FALLBACK_SALTED_SLH_DSA = replace(
+    SUITE_PARANOID_FALLBACK_SLH_DSA,
+    suite_id=0x0153,
+    name="paranoid-aes-salted-slh-dsa-v2",
+    kems=("X25519", "ML-KEM-1024", "FrodoKEM-1344-AES-salted"),
+    description=(
+        "Multi-family fallback (salted FrodoKEM-AES + SLH-DSA): ECC + "
+        "ML-KEM-1024 + salted FrodoKEM-1344-AES KEM and hash-based SLH-DSA signature"
+    ),
+)
 
 ALL_SUITES: Tuple[CipherSuite, ...] = (
     SUITE_BALANCED,
@@ -166,20 +216,26 @@ ALL_SUITES: Tuple[CipherSuite, ...] = (
     SUITE_PARANOID_SLH_DSA,
     SUITE_PARANOID_ARCHIVE_SLH_DSA,
     SUITE_PARANOID_FALLBACK_SLH_DSA,
+    SUITE_PARANOID_SALTED_SLH_DSA,
+    SUITE_PARANOID_FALLBACK_SALTED_SLH_DSA,
 )
 
 PROFILE_CANDIDATES = {
     "balanced": (SUITE_BALANCED, SUITE_BALANCED_FALLBACK),
     "high": (SUITE_HIGH, SUITE_HIGH_FALLBACK),
     "paranoid": (
-        SUITE_PARANOID, SUITE_PARANOID_SLH_DSA,
-        SUITE_PARANOID_FALLBACK, SUITE_PARANOID_FALLBACK_SLH_DSA,
-        SUITE_PARANOID_ARCHIVE, SUITE_PARANOID_ARCHIVE_SLH_DSA,
+        SUITE_PARANOID,
+        SUITE_PARANOID_SALTED_SLH_DSA,
+        SUITE_PARANOID_SLH_DSA,
+        SUITE_PARANOID_FALLBACK,
+        SUITE_PARANOID_FALLBACK_SALTED_SLH_DSA,
+        SUITE_PARANOID_FALLBACK_SLH_DSA,
+        SUITE_PARANOID_ARCHIVE,
+        SUITE_PARANOID_ARCHIVE_SLH_DSA,
     ),
     "paranoid-archive": (
-        SUITE_PARANOID_ARCHIVE, SUITE_PARANOID_ARCHIVE_SLH_DSA,
-        SUITE_PARANOID, SUITE_PARANOID_SLH_DSA,
-        SUITE_PARANOID_FALLBACK, SUITE_PARANOID_FALLBACK_SLH_DSA,
+        SUITE_PARANOID_ARCHIVE,
+        SUITE_PARANOID_ARCHIVE_SLH_DSA,
     ),
 }
 
@@ -194,14 +250,81 @@ class CipherSuiteRegistry:
         enabled_kems: Optional[Iterable[str]] = None,
         enabled_sigs: Optional[Iterable[str]] = None,
         suites: Sequence[CipherSuite] = ALL_SUITES,
+        kem_ciphertext_lengths: Optional[Mapping[str, int]] = None,
     ):
+        self._using_live_kems = enabled_kems is None
         self._enabled_kems: Set[str] = set(
             enabled_kems if enabled_kems is not None else OQS.get_enabled_kem_mechanisms()
         )
         self._enabled_sigs: Set[str] = set(
             enabled_sigs if enabled_sigs is not None else OQS.get_enabled_sig_mechanisms()
         )
+        self._explicit_kem_ct_lengths: Optional[Dict[str, int]] = (
+            dict(kem_ciphertext_lengths) if kem_ciphertext_lengths is not None else None
+        )
+        self._kem_ct_len_cache: Dict[str, Optional[int]] = {}
         self._suites_by_id = {s.suite_id: s for s in suites}
+
+    def _get_provider_ciphertext_length(self, provider_name: str) -> Optional[int]:
+        if self._explicit_kem_ct_lengths is not None:
+            if provider_name in self._explicit_kem_ct_lengths:
+                return self._explicit_kem_ct_lengths[provider_name]
+            if provider_name.startswith("eFrodoKEM-1344-"):
+                return FRODO_1344_UNSALTED_CT_LEN
+            return None
+        if provider_name in self._kem_ct_len_cache:
+            return self._kem_ct_len_cache[provider_name]
+
+        ct_len: Optional[int] = None
+        if self._using_live_kems:
+            try:
+                with OQS.KeyEncapsulation(provider_name) as kem:
+                    ct_len = int(kem.details["length_ciphertext"])
+            except Exception:
+                ct_len = None
+        else:
+            if provider_name.startswith("eFrodoKEM-1344-"):
+                ct_len = FRODO_1344_UNSALTED_CT_LEN
+            elif provider_name in ("FrodoKEM-1344-SHAKE", "FrodoKEM-1344-AES"):
+                if f"e{provider_name}" in self._enabled_kems:
+                    ct_len = FRODO_1344_SALTED_CT_LEN
+                else:
+                    try:
+                        with OQS.KeyEncapsulation(provider_name) as kem:
+                            ct_len = int(kem.details["length_ciphertext"])
+                    except Exception:
+                        ct_len = FRODO_1344_UNSALTED_CT_LEN
+
+        self._kem_ct_len_cache[provider_name] = ct_len
+        return ct_len
+
+    def resolve_kem_provider(self, kem_algorithm: str) -> Optional[str]:
+        """Map a canonical wire KEM name to the matching local liboqs mechanism name."""
+        if kem_algorithm in CLASSICAL_KEMS:
+            return kem_algorithm
+        if kem_algorithm not in KEM_WIRE_VARIANTS:
+            return kem_algorithm if kem_algorithm in self._enabled_kems else None
+
+        candidates, expected_ct_len = KEM_WIRE_VARIANTS[kem_algorithm]
+        for provider_name in candidates:
+            if provider_name not in self._enabled_kems:
+                continue
+            if self._get_provider_ciphertext_length(provider_name) == expected_ct_len:
+                return provider_name
+        return None
+
+    def kem_provider_map(self, suite: CipherSuite) -> Dict[str, str]:
+        """Return ``{wire_kem_name: local_provider_name}`` for all KEMs in *suite*."""
+        mapping: Dict[str, str] = {}
+        for kem_alg in suite.kems:
+            provider = self.resolve_kem_provider(kem_alg)
+            if provider is None:
+                raise ValueError(
+                    f"KEM '{kem_alg}' required by suite '{suite.name}' "
+                    f"(0x{suite.suite_id:04x}) is not supported locally"
+                )
+            mapping[kem_alg] = provider
+        return mapping
 
     def is_suite_supported(self, suite: CipherSuite) -> bool:
         """Return True iff *suite* is registered, PQ-safe, and locally enabled."""
@@ -211,7 +334,7 @@ class CipherSuiteRegistry:
         if not suite.pq_kems or not suite.pq_signatures:
             # Never allow a classical-only suite.
             return False
-        kems_ok = all(k in self._enabled_kems for k in suite.pq_kems)
+        kems_ok = all(self.resolve_kem_provider(k) is not None for k in suite.pq_kems)
         sigs_ok = all(s in self._enabled_sigs for s in suite.pq_signatures)
         return kems_ok and sigs_ok
 
@@ -274,6 +397,10 @@ class CipherSuiteRegistry:
             if self.is_suite_supported(suite):
                 return suite
 
+        if normalized == "paranoid-archive":
+            raise RuntimeError(
+                "Profile 'paranoid-archive' requires a supported Classic McEliece suite"
+            )
         raise RuntimeError(
             f"Profile '{normalized}' is not supported by the installed liboqs "
             f"(refusing to downgrade security level or drop post-quantum protection)"
@@ -353,11 +480,6 @@ class CipherSuiteRegistry:
             if not selected:
                 raise RuntimeError("No supported post-quantum suites available for 'auto' profile")
             return tuple(selected)
-        if normalized == "paranoid-archive":
-            for suite in PROFILE_CANDIDATES[normalized]:
-                if suite.profile == normalized and self.is_suite_supported(suite):
-                    return (suite,)
-            raise RuntimeError("Profile 'paranoid-archive' key generation requires a supported Classic McEliece suite")
         return (self.resolve_profile(normalized),)
 
     def select_compatible_suite(

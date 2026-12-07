@@ -9,7 +9,7 @@ Provides uniform KEM and signature interfaces across both classical
 """
 
 import struct
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -32,7 +32,24 @@ def _len_prefixed(data: bytes) -> bytes:
 # Unified KEM primitives (X25519 + liboqs)
 # ---------------------------------------------------------------------------
 
-def generate_kem_keypair(algorithm: str) -> Tuple[bytes, bytes]:
+def _resolve_kem_provider_name(
+    algorithm: str, provider_algorithm: Optional[str] = None
+) -> str:
+    if provider_algorithm is not None:
+        return provider_algorithm
+    from .suites import CipherSuiteRegistry, KEM_WIRE_VARIANTS
+
+    if algorithm in KEM_WIRE_VARIANTS:
+        resolved = CipherSuiteRegistry().resolve_kem_provider(algorithm)
+        if resolved is None:
+            raise ValueError(f"KEM wire variant '{algorithm}' is not supported by local liboqs")
+        return resolved
+    return algorithm
+
+
+def generate_kem_keypair(
+    algorithm: str, *, provider_algorithm: Optional[str] = None
+) -> Tuple[bytes, bytes]:
     """Generate a ``(private_key_bytes, public_key_bytes)`` pair for *algorithm*."""
     if algorithm == "X25519":
         priv = X25519PrivateKey.generate()
@@ -47,13 +64,19 @@ def generate_kem_keypair(algorithm: str) -> Tuple[bytes, bytes]:
         )
         return priv_bytes, pub_bytes
 
-    with OQS.KeyEncapsulation(algorithm) as kem:
+    provider = _resolve_kem_provider_name(algorithm, provider_algorithm)
+    with OQS.KeyEncapsulation(provider) as kem:
         pub_bytes = kem.generate_keypair()
         priv_bytes = kem.export_secret_key()
     return priv_bytes, pub_bytes
 
 
-def kem_encapsulate(algorithm: str, recipient_public_key: bytes) -> Tuple[bytes, bytes]:
+def kem_encapsulate(
+    algorithm: str,
+    recipient_public_key: bytes,
+    *,
+    provider_algorithm: Optional[str] = None,
+) -> Tuple[bytes, bytes]:
     """Encapsulate a fresh shared secret; returns ``(ciphertext, shared_secret)``."""
     if algorithm == "X25519":
         recipient_pub = X25519PublicKey.from_public_bytes(recipient_public_key)
@@ -65,13 +88,18 @@ def kem_encapsulate(algorithm: str, recipient_public_key: bytes) -> Tuple[bytes,
         )
         return ciphertext, shared_secret
 
-    with OQS.KeyEncapsulation(algorithm) as kem:
+    provider = _resolve_kem_provider_name(algorithm, provider_algorithm)
+    with OQS.KeyEncapsulation(provider) as kem:
         ciphertext, shared_secret = kem.encap_secret(recipient_public_key)
     return ciphertext, shared_secret
 
 
 def kem_decapsulate(
-    algorithm: str, ciphertext: bytes, recipient_private_key: bytes
+    algorithm: str,
+    ciphertext: bytes,
+    recipient_private_key: bytes,
+    *,
+    provider_algorithm: Optional[str] = None,
 ) -> bytes:
     """Decapsulate *ciphertext* using *recipient_private_key*; returns ``shared_secret``."""
     if algorithm == "X25519":
@@ -79,7 +107,8 @@ def kem_decapsulate(
         eph_pub = X25519PublicKey.from_public_bytes(ciphertext)
         return priv.exchange(eph_pub)
 
-    with OQS.KeyEncapsulation(algorithm, secret_key=recipient_private_key) as kem:
+    provider = _resolve_kem_provider_name(algorithm, provider_algorithm)
+    with OQS.KeyEncapsulation(provider, secret_key=recipient_private_key) as kem:
         return kem.decap_secret(ciphertext)
 
 
@@ -137,6 +166,8 @@ def hybrid_encapsulate(
     kem_algorithms: Sequence[str],
     recipient_public_keys: Dict[str, bytes],
     salt: bytes,
+    *,
+    provider_map: Optional[Mapping[str, str]] = None,
 ) -> Tuple[List[bytes], bytes]:
     """Run all KEMs in *kem_algorithms* and combine their shared secrets."""
     ciphertexts: List[bytes] = []
@@ -147,7 +178,8 @@ def hybrid_encapsulate(
         if alg not in recipient_public_keys:
             raise ValueError(f"Recipient public bundle missing KEM key for '{alg}'")
         pk = recipient_public_keys[alg]
-        ct, ss = kem_encapsulate(alg, pk)
+        provider = provider_map.get(alg) if provider_map is not None else None
+        ct, ss = kem_encapsulate(alg, pk, provider_algorithm=provider)
         pub_keys_ordered.append(pk)
         ciphertexts.append(ct)
         shared_secrets.append(ss)
@@ -170,6 +202,8 @@ def hybrid_decapsulate(
     recipient_private_keys: Dict[str, bytes],
     recipient_public_keys: Dict[str, bytes],
     salt: bytes,
+    *,
+    provider_map: Optional[Mapping[str, str]] = None,
 ) -> bytes:
     """Decapsulate all KEM ciphertexts and re-derive the combined AEAD key."""
     if len(kem_algorithms) != len(ciphertexts):
@@ -183,7 +217,8 @@ def hybrid_decapsulate(
     for alg, ct in zip(kem_algorithms, ciphertexts):
         if alg not in recipient_private_keys or alg not in recipient_public_keys:
             raise ValueError(f"Recipient identity missing KEM key pair for '{alg}'")
-        ss = kem_decapsulate(alg, ct, recipient_private_keys[alg])
+        provider = provider_map.get(alg) if provider_map is not None else None
+        ss = kem_decapsulate(alg, ct, recipient_private_keys[alg], provider_algorithm=provider)
         shared_secrets.append(ss)
         pub_keys_ordered.append(recipient_public_keys[alg])
 

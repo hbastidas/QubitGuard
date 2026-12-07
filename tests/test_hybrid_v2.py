@@ -30,11 +30,15 @@ from QubitGuard.cli import cli
 from QubitGuard.combiners import combine_kem_secrets, decode_multi_signature, encode_multi_signature
 from QubitGuard.suites import (
     AUTO_PARANOID_PAYLOAD_THRESHOLD,
+    FRODO_1344_SALTED_CT_LEN,
+    FRODO_1344_UNSALTED_CT_LEN,
     SUITE_HIGH_FALLBACK,
     SUITE_PARANOID_ARCHIVE,
     SUITE_PARANOID_ARCHIVE_SLH_DSA,
     SUITE_PARANOID_FALLBACK,
+    SUITE_PARANOID_FALLBACK_SALTED_SLH_DSA,
     SUITE_PARANOID_FALLBACK_SLH_DSA,
+    SUITE_PARANOID_SALTED_SLH_DSA,
     SUITE_PARANOID_SLH_DSA,
 )
 from QubitGuard.combiners import generate_sig_keypair
@@ -109,20 +113,37 @@ def test_auto_profile_adapts_to_payload_size():
     large_msg = os.urandom(AUTO_PARANOID_PAYLOAD_THRESHOLD + 1024)
     large_packet = qg.encrypt(large_msg, recipient_public=bob.public_bundle, sender_identity=alice)
     large_meta = qg.inspect(large_packet)
-    for primary in (SUITE_PARANOID, SUITE_PARANOID_SLH_DSA):
+    for primary in (SUITE_PARANOID, SUITE_PARANOID_SALTED_SLH_DSA, SUITE_PARANOID_SLH_DSA):
         if qg.registry.is_suite_supported(primary):
             assert large_meta["suite"]["suite_id_int"] == primary.suite_id
             break
     assert qg.decrypt(large_packet, recipient_identity=bob, sender_public=alice.public_bundle) == large_msg
 
 
-@pytest.mark.parametrize("fallback", [SUITE_PARANOID_FALLBACK, SUITE_PARANOID_FALLBACK_SLH_DSA])
+@pytest.mark.parametrize(
+    "fallback",
+    [
+        SUITE_PARANOID_FALLBACK,
+        SUITE_PARANOID_FALLBACK_SALTED_SLH_DSA,
+        SUITE_PARANOID_FALLBACK_SLH_DSA,
+    ],
+)
 def test_auto_large_payload_uses_frodo_aes_fallback(fallback):
-    enabled_kems = set(oqs.get_enabled_kem_mechanisms()) - {"FrodoKEM-1344-SHAKE"}
+    enabled_kems = set(oqs.get_enabled_kem_mechanisms()) - {
+        "FrodoKEM-1344-SHAKE",
+        "eFrodoKEM-1344-SHAKE",
+    }
     registry = CipherSuiteRegistry(
         enabled_kems=enabled_kems,
-        suites=(SUITE_HIGH, SUITE_PARANOID, SUITE_PARANOID_SLH_DSA,
-                SUITE_PARANOID_ARCHIVE, SUITE_PARANOID_ARCHIVE_SLH_DSA, fallback),
+        suites=(
+            SUITE_HIGH,
+            SUITE_PARANOID,
+            SUITE_PARANOID_SALTED_SLH_DSA,
+            SUITE_PARANOID_SLH_DSA,
+            SUITE_PARANOID_ARCHIVE,
+            SUITE_PARANOID_ARCHIVE_SLH_DSA,
+            fallback,
+        ),
     )
     if not registry.is_suite_supported(fallback):
         pytest.skip(f"Requires liboqs support for {fallback.name}")
@@ -406,7 +427,8 @@ def test_key_bundle_rejects_empty_passphrase_and_excessive_kdf_params(tmp_path):
 # 5. Backwards compatibility with legacy v1 packets
 # ---------------------------------------------------------------------------
 
-def test_v1_legacy_packet_inspection_and_compatibility(legacy_mechanisms):
+@pytest.mark.usefixtures("legacy_mechanisms")
+def test_v1_legacy_packet_inspection_and_compatibility():
     cm = CryptoManager()
     priv_kem, pub_kem = cm.generate_key_exchange_pair()
     priv_sig, pub_sig = cm.generate_signing_pair()
@@ -634,7 +656,8 @@ def test_inspect_rejects_truncated_and_trailing_v2_packets_and_signatures():
         inspect_packet(valid_sig[:-5])
 
 
-def test_inspect_legacy_v1_detached_signature(legacy_mechanisms):
+@pytest.mark.usefixtures("legacy_mechanisms")
+def test_inspect_legacy_v1_detached_signature():
     cm = CryptoManager()
     priv_sig, pub_sig = cm.generate_signing_pair()
     cm.signing_private_key = priv_sig
@@ -787,13 +810,12 @@ def test_auto_identity_includes_archival_and_fallback_suites():
     assert SUITE_HIGH_FALLBACK.suite_id in auto_ids
 
 
-def test_cli_legacy_genkeys_succeeds_without_v2_and_export_keys_respects_v2(
-    tmp_path, monkeypatch, legacy_mechanisms
-):
+@pytest.mark.usefixtures("legacy_mechanisms")
+def test_cli_legacy_genkeys_succeeds_without_v2(tmp_path, monkeypatch):
     from QubitGuard import cli as cli_module
 
     runner = CliRunner()
-    # 1. Simulate liboqs without v2 profiles: default genkeys still creates legacy .bin keys
+    # Simulate liboqs without v2 profiles: default genkeys still creates legacy .bin keys
     legacy_dir = tmp_path / "legacy_only"
 
     class NoV2QubitGuard:
@@ -806,24 +828,42 @@ def test_cli_legacy_genkeys_succeeds_without_v2_and_export_keys_respects_v2(
     assert (legacy_dir / "kyber_public_key.bin").exists()
     assert (legacy_dir / "dilithium_public_key.bin").exists()
 
-    # Restore real QubitGuard for export-keys test
-    monkeypatch.setattr(cli_module, "QubitGuard", QubitGuard)
 
-    # 2. Generate default keys (.bin + v2), then regenerate with --profile paranoid in same dir
+def test_cli_export_keys_prefers_newer_v2_bundle_over_stale_v1(tmp_path):
+    registry = CipherSuiteRegistry()
+    selected_profile = None
+    for candidate in ("paranoid", "high", "balanced"):
+        try:
+            registry.resolve_profile(candidate)
+            selected_profile = candidate
+            break
+        except RuntimeError:
+            continue
+    if selected_profile is None:
+        pytest.skip("Requires at least one supported v2 profile")
+
+    runner = CliRunner()
     mixed_dir = tmp_path / "mixed_keys"
-    assert runner.invoke(cli, ["genkeys", "-o", str(mixed_dir)]).exit_code == 0
-    assert runner.invoke(cli, ["genkeys", "-o", str(mixed_dir), "--profile", "paranoid"]).exit_code == 0
+    mixed_dir.mkdir()
+    # Place stale legacy .bin files in the directory before generating the v2 bundle
+    (mixed_dir / "kyber_public_key.bin").write_bytes(b"stale-kyber-pub")
+    (mixed_dir / "dilithium_public_key.bin").write_bytes(b"stale-dilithium-pub")
 
-    # Exporting to .qgk AND to .json must now export the newer paranoid v2 bundle, not stale .bin
+    res_gen = runner.invoke(
+        cli, ["genkeys", "-o", str(mixed_dir), "--profile", selected_profile]
+    )
+    assert res_gen.exit_code == 0, res_gen.output
+
+    # Exporting to .qgk AND to .json must select the newer v2 bundle, not stale .bin
     out_qgk = tmp_path / "exported.qgk"
     res_qgk = runner.invoke(cli, ["export-keys", str(out_qgk), "-k", str(mixed_dir)])
     assert res_qgk.exit_code == 0, res_qgk.output
-    assert PublicKeyBundle.load(out_qgk).profile == "paranoid"
+    assert PublicKeyBundle.load(out_qgk).profile == selected_profile
 
     out_json = tmp_path / "exported.json"
     res_json = runner.invoke(cli, ["export-keys", str(out_json), "-k", str(mixed_dir)])
     assert res_json.exit_code == 0, res_json.output
-    assert PublicKeyBundle.load(out_json).profile == "paranoid"
+    assert PublicKeyBundle.load(out_json).profile == selected_profile
 
     # Explicit --format v1 still exports the legacy .bin keys when requested
     out_v1 = tmp_path / "exported_v1.json"
@@ -1042,35 +1082,66 @@ def test_scrypt_write_fallback_does_not_change_read_kdf(tmp_path, monkeypatch):
 
 def test_archive_generation_requires_code_based_suite():
     registry = CipherSuiteRegistry(
-        enabled_kems=SUITE_PARANOID.pq_kems, enabled_sigs=SUITE_PARANOID.pq_signatures
+        enabled_kems=SUITE_PARANOID.pq_kems,
+        enabled_sigs=SUITE_PARANOID.pq_signatures + SUITE_PARANOID_ARCHIVE.pq_signatures,
+        kem_ciphertext_lengths={"FrodoKEM-1344-SHAKE": FRODO_1344_UNSALTED_CT_LEN},
     )
+    # Explicit paranoid-archive resolution, profile listing, and keygen must agree
+    with pytest.raises(RuntimeError, match="requires a supported Classic McEliece suite"):
+        registry.resolve_profile("paranoid-archive")
+    available = registry.list_available_profiles()
+    assert available["paranoid-archive"]["supported"] is False
+    assert available["paranoid"]["suite_id_int"] == SUITE_PARANOID.suite_id
+
     qg = QubitGuard(profile="paranoid-archive", registry=registry)
-    assert registry.resolve_profile("paranoid-archive") == SUITE_PARANOID
     with pytest.raises(RuntimeError, match="requires a supported Classic McEliece suite"):
         qg.generate_identity()
+
+    # While auto with archive=True treats archival as a preference and falls back to paranoid
+    assert registry.resolve_profile("auto", archive=True) == SUITE_PARANOID
 
 
 @pytest.mark.parametrize("constraint", ["policy", "keys"])
 def test_explicit_signing_uses_permitted_variant_with_keys(constraint):
-    qg = QubitGuard(profile="paranoid")
-    sender = qg.generate_identity(profile="auto")
-    primary = qg.registry.resolve_signature_profile("paranoid")
-    candidates = (SUITE_PARANOID_FALLBACK, SUITE_PARANOID_FALLBACK_SLH_DSA)
+    registry = CipherSuiteRegistry()
+    try:
+        primary = registry.resolve_signature_profile("paranoid")
+    except RuntimeError:
+        pytest.skip("Requires a supported paranoid signature suite")
+
+    fallback_candidates = (
+        SUITE_PARANOID_FALLBACK,
+        SUITE_PARANOID_FALLBACK_SALTED_SLH_DSA,
+        SUITE_PARANOID_FALLBACK_SLH_DSA,
+    )
     fallback = next(
-        (suite for suite in candidates if suite != primary
-         and suite.suite_id in sender.public_bundle.supported_suites
-         and suite.pq_signatures != primary.pq_signatures),
+        (
+            suite
+            for suite in fallback_candidates
+            if suite != primary
+            and registry.is_suite_supported(suite)
+            and suite.pq_signatures != primary.pq_signatures
+        ),
         None,
     )
-    if fallback is None or primary.suite_id not in sender.public_bundle.supported_suites:
+    if fallback is None or not registry.is_suite_supported(primary):
         pytest.skip("Requires supported primary and fallback paranoid suites")
+
+    qg = QubitGuard(profile="paranoid", registry=registry)
+    sender = qg.generate_identity(profile="auto")
     signature = qg.sign(b"payload", sender, profile="paranoid")
     assert qg.inspect(signature)["suite"]["suite_id_int"] == primary.suite_id
 
     if constraint == "policy":
         sender.public_bundle.supported_suites[:] = [fallback.suite_id]
     else:
-        del sender.sig_private_keys[primary.pq_signatures[0]]
+        for suite in (
+            primary,
+            SUITE_PARANOID,
+            SUITE_PARANOID_SALTED_SLH_DSA,
+            SUITE_PARANOID_SLH_DSA,
+        ):
+            sender.sig_private_keys.pop(suite.pq_signatures[0], None)
     signature = qg.sign(b"payload", sender, profile="paranoid")
     assert qg.inspect(signature)["suite"]["suite_id_int"] == fallback.suite_id
     assert qg.verify(b"payload", signature, sender.public_bundle)
@@ -1126,7 +1197,7 @@ def test_genkeys_serializes_concurrent_replacements(tmp_path, monkeypatch):
     first = qg.generate_identity(owner="first")
     second = qg.generate_identity(owner="second")
     first_replaced_private = Event()
-    second_staged = Event()
+    second_attempting_lock = Event()
     finish_first = Event()
     real_replace = os.replace
 
@@ -1136,20 +1207,37 @@ def test_genkeys_serializes_concurrent_replacements(tmp_path, monkeypatch):
             first_replaced_private.set()
             assert finish_first.wait(5)
 
-    save_second_public = second.save_public
-
-    def signal_staged(path):
-        save_second_public(path)
-        second_staged.set()
-
     monkeypatch.setattr(os, "replace", pause_first)
-    monkeypatch.setattr(second, "save_public", signal_staged)
+
+    if os.name == "nt":
+        import msvcrt
+
+        real_locking = msvcrt.locking
+
+        def signal_on_lock_attempt(fd, mode, nbytes):
+            if mode == msvcrt.LK_LOCK and first_replaced_private.is_set():
+                second_attempting_lock.set()
+            return real_locking(fd, mode, nbytes)
+
+        monkeypatch.setattr(msvcrt, "locking", signal_on_lock_attempt)
+    else:
+        import fcntl
+
+        real_flock = fcntl.flock
+
+        def signal_on_lock_attempt(fd, operation):
+            if operation == fcntl.LOCK_EX and first_replaced_private.is_set():
+                second_attempting_lock.set()
+            return real_flock(fd, operation)
+
+        monkeypatch.setattr(fcntl, "flock", signal_on_lock_attempt)
+
     with ThreadPoolExecutor(max_workers=2) as pool:
         pending_first = pool.submit(_stage_and_save_v2_keypair, first, tmp_path)
         try:
             assert first_replaced_private.wait(5)
             pending_second = pool.submit(_stage_and_save_v2_keypair, second, tmp_path)
-            assert second_staged.wait(5)
+            assert second_attempting_lock.wait(5)
             with pytest.raises(TimeoutError):
                 pending_second.result(timeout=0.2)
         finally:
@@ -1158,3 +1246,342 @@ def test_genkeys_serializes_concurrent_replacements(tmp_path, monkeypatch):
         pending_second.result()
     assert PublicKeyBundle.load(tmp_path / "public.qgk").owner == "second"
     assert Identity.load_private(tmp_path / "private.qgk").public_bundle.owner == "second"
+
+
+def test_interrupted_rotation_recovered_before_opening_keypair(tmp_path):
+    from QubitGuard.hybrid import KEYPAIR_JOURNAL_FILENAME, recover_pending_keypair_rotation
+
+    qg = QubitGuard(profile="balanced")
+    sender = qg.generate_identity(owner="sender")
+    original = qg.generate_identity(owner="original")
+    replacement = qg.generate_identity(owner="replacement")
+
+    # 1. Simulate SIGKILL AFTER replacing private.qgk and BEFORE replacing public.qgk
+    key_dir = tmp_path / "sigkill_mid_rotation"
+    key_dir.mkdir()
+    original.save_public(key_dir / "public.qgk")
+    original.save_private(key_dir / "private.qgk")
+    packet = qg.encrypt(b"secret for original", original.public_bundle, sender)
+
+    # Emulate crashed mid-rotation state left on disk
+    bak_path = key_dir / ".private.qgk.crash.bak"
+    bak_path.write_bytes((key_dir / "private.qgk").read_bytes())
+    replacement.save_private(key_dir / "private.qgk")
+    pub_tmp = key_dir / ".public.qgk.crash.tmp"
+    replacement.save_public(pub_tmp)
+    (key_dir / KEYPAIR_JOURNAL_FILENAME).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "priv_tmp": ".private.qgk.crash.tmp",
+                "pub_tmp": pub_tmp.name,
+                "priv_backup": bak_path.name,
+                "had_existing_priv": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Opening private.qgk (as decrypt does) must automatically roll back to original
+    loaded_priv = Identity.load_private(key_dir / "private.qgk")
+    assert loaded_priv.public_bundle.owner == "original"
+    assert qg.decrypt(packet, loaded_priv, sender.public_bundle) == b"secret for original"
+    assert PublicKeyBundle.load(key_dir / "public.qgk").owner == "original"
+    assert not (key_dir / KEYPAIR_JOURNAL_FILENAME).exists()
+    assert not bak_path.exists()
+    assert not pub_tmp.exists()
+
+    # 2. Simulate SIGKILL AFTER both os.replace calls completed (journal + .bak left behind)
+    committed_dir = tmp_path / "sigkill_after_commit"
+    committed_dir.mkdir()
+    replacement.save_public(committed_dir / "public.qgk")
+    replacement.save_private(committed_dir / "private.qgk")
+    leftover_bak = committed_dir / ".private.qgk.after.bak"
+    original.save_private(leftover_bak)
+    (committed_dir / KEYPAIR_JOURNAL_FILENAME).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "priv_tmp": ".private.qgk.after.tmp",
+                "pub_tmp": ".public.qgk.after.tmp",
+                "priv_backup": leftover_bak.name,
+                "had_existing_priv": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert PublicKeyBundle.load(committed_dir / "public.qgk").owner == "replacement"
+    assert Identity.load_private(committed_dir / "private.qgk").public_bundle.owner == "replacement"
+    assert not leftover_bak.exists()
+    assert not (committed_dir / KEYPAIR_JOURNAL_FILENAME).exists()
+
+    # 3. Simulate SIGKILL during initial generation (no prior private.qgk)
+    initial_dir = tmp_path / "sigkill_initial"
+    initial_dir.mkdir()
+    replacement.save_private(initial_dir / "private.qgk")
+    init_pub_tmp = initial_dir / ".public.qgk.init.tmp"
+    replacement.save_public(init_pub_tmp)
+    (initial_dir / KEYPAIR_JOURNAL_FILENAME).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "priv_tmp": ".private.qgk.init.tmp",
+                "pub_tmp": init_pub_tmp.name,
+                "priv_backup": None,
+                "had_existing_priv": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert recover_pending_keypair_rotation(initial_dir) is True
+    assert not (initial_dir / "private.qgk").exists()
+    assert not init_pub_tmp.exists()
+    assert not (initial_dir / KEYPAIR_JOURNAL_FILENAME).exists()
+
+
+def test_frodokem_cross_version_015_016_wire_variants_and_round_trip(monkeypatch):
+    from QubitGuard import combiners as combiners_module
+
+    # 1. Verify distinct suite IDs prevent 0.15 (21,632 B unsalted) and salted-only
+    #    0.16 (21,696 B salted) peers from falsely advertising a shared suite ID.
+    reg_015 = CipherSuiteRegistry(
+        enabled_kems={"ML-KEM-1024", "FrodoKEM-1344-SHAKE", "FrodoKEM-1344-AES"},
+        enabled_sigs={"ML-DSA-87", "SLH_DSA_PURE_SHA2_256F", "SLH_DSA_PURE_SHAKE_256F"},
+        kem_ciphertext_lengths={
+            "FrodoKEM-1344-SHAKE": FRODO_1344_UNSALTED_CT_LEN,
+            "FrodoKEM-1344-AES": FRODO_1344_UNSALTED_CT_LEN,
+        },
+    )
+    reg_016_salted_only = CipherSuiteRegistry(
+        enabled_kems={"ML-KEM-1024", "FrodoKEM-1344-SHAKE", "FrodoKEM-1344-AES"},
+        enabled_sigs={"ML-DSA-87", "SLH_DSA_PURE_SHA2_256F", "SLH_DSA_PURE_SHAKE_256F"},
+        kem_ciphertext_lengths={
+            "FrodoKEM-1344-SHAKE": FRODO_1344_SALTED_CT_LEN,
+            "FrodoKEM-1344-AES": FRODO_1344_SALTED_CT_LEN,
+        },
+    )
+    reg_016_both = CipherSuiteRegistry(
+        enabled_kems={
+            "ML-KEM-1024",
+            "FrodoKEM-1344-SHAKE",
+            "eFrodoKEM-1344-SHAKE",
+            "FrodoKEM-1344-AES",
+            "eFrodoKEM-1344-AES",
+        },
+        enabled_sigs={"ML-DSA-87", "SLH_DSA_PURE_SHA2_256F", "SLH_DSA_PURE_SHAKE_256F"},
+        kem_ciphertext_lengths={
+            "FrodoKEM-1344-SHAKE": FRODO_1344_SALTED_CT_LEN,
+            "eFrodoKEM-1344-SHAKE": FRODO_1344_UNSALTED_CT_LEN,
+            "FrodoKEM-1344-AES": FRODO_1344_SALTED_CT_LEN,
+            "eFrodoKEM-1344-AES": FRODO_1344_UNSALTED_CT_LEN,
+        },
+    )
+
+    assert reg_015.resolve_profile("paranoid") == SUITE_PARANOID_SLH_DSA
+    assert reg_015.is_suite_supported(SUITE_PARANOID_SALTED_SLH_DSA) is False
+    assert reg_015.resolve_kem_provider("FrodoKEM-1344-SHAKE") == "FrodoKEM-1344-SHAKE"
+
+    assert reg_016_salted_only.resolve_profile("paranoid") == SUITE_PARANOID_SALTED_SLH_DSA
+    assert reg_016_salted_only.is_suite_supported(SUITE_PARANOID_SLH_DSA) is False
+    assert reg_016_salted_only.is_suite_supported(SUITE_PARANOID_FALLBACK_SLH_DSA) is False
+    assert (
+        reg_016_salted_only.is_suite_supported(SUITE_PARANOID_FALLBACK_SALTED_SLH_DSA)
+        is True
+    )
+    assert reg_016_salted_only.resolve_kem_provider("FrodoKEM-1344-SHAKE-salted") == "FrodoKEM-1344-SHAKE"
+
+    assert reg_016_both.resolve_profile("paranoid") == SUITE_PARANOID_SALTED_SLH_DSA
+    assert reg_016_both.is_suite_supported(SUITE_PARANOID_SLH_DSA) is True
+    assert reg_016_both.resolve_kem_provider("FrodoKEM-1344-SHAKE") == "eFrodoKEM-1344-SHAKE"
+    assert reg_016_both.resolve_kem_provider("FrodoKEM-1344-SHAKE-salted") == "FrodoKEM-1344-SHAKE"
+
+    # 2. Cross-version round-trip: liboqs 0.15 peer ("FrodoKEM-1344-SHAKE" -> 21,632 B)
+    #    interoperates with liboqs 0.16 peer ("eFrodoKEM-1344-SHAKE" -> 21,632 B)
+    #    over shared suite 0x0123 using the canonical wire transcript name.
+    enabled_live_kems = set(oqs.get_enabled_kem_mechanisms())
+    enabled_live_sigs = set(oqs.get_enabled_sig_mechanisms())
+    live_frodo_unsalted = (
+        "eFrodoKEM-1344-SHAKE"
+        if "eFrodoKEM-1344-SHAKE" in enabled_live_kems
+        else ("FrodoKEM-1344-SHAKE" if "FrodoKEM-1344-SHAKE" in enabled_live_kems else None)
+    )
+    live_sig_backend = (
+        "SLH_DSA_PURE_SHA2_256F"
+        if "SLH_DSA_PURE_SHA2_256F" in enabled_live_sigs
+        else ("SPHINCS+-SHA2-256f-simple" if "SPHINCS+-SHA2-256f-simple" in enabled_live_sigs else None)
+    )
+    if live_frodo_unsalted is None or "ML-KEM-1024" not in enabled_live_kems or live_sig_backend is None:
+        pytest.skip("Requires local FrodoKEM-1344-SHAKE, ML-KEM-1024, and hash-based signature")
+
+    real_kem_cls = oqs.KeyEncapsulation
+    real_sig_cls = oqs.Signature
+    observed_kem_providers = []
+
+    class CrossVersionOQS:
+        @staticmethod
+        def KeyEncapsulation(alg, *args, **kwargs):
+            observed_kem_providers.append(alg)
+            if alg in ("FrodoKEM-1344-SHAKE", "eFrodoKEM-1344-SHAKE"):
+                return real_kem_cls(live_frodo_unsalted, *args, **kwargs)
+            return real_kem_cls(alg, *args, **kwargs)
+
+        @staticmethod
+        def Signature(alg, *args, **kwargs):
+            if alg == "SLH_DSA_PURE_SHA2_256F":
+                return real_sig_cls(live_sig_backend, *args, **kwargs)
+            return real_sig_cls(alg, *args, **kwargs)
+
+    monkeypatch.setattr(combiners_module, "OQS", CrossVersionOQS)
+
+    # Construct 0.15 peer (only 0x0123 via "FrodoKEM-1344-SHAKE") and 0.16 peer
+    # (0x0143 + 0x0123 where 0x0123 maps to provider "eFrodoKEM-1344-SHAKE").
+    qg_015 = QubitGuard(profile="paranoid", registry=reg_015)
+    qg_016 = QubitGuard(
+        profile="auto",
+        registry=CipherSuiteRegistry(
+            enabled_kems={"ML-KEM-1024", "eFrodoKEM-1344-SHAKE"},
+            enabled_sigs={"ML-DSA-87", "SLH_DSA_PURE_SHA2_256F"},
+            kem_ciphertext_lengths={"eFrodoKEM-1344-SHAKE": FRODO_1344_UNSALTED_CT_LEN},
+        ),
+    )
+
+    peer_015 = qg_015.generate_identity(owner="peer-015")
+    peer_016 = qg_016.generate_identity(owner="peer-016", profile="paranoid")
+    assert peer_015.public_bundle.default_suite_id == SUITE_PARANOID_SLH_DSA.suite_id
+    assert peer_016.public_bundle.default_suite_id == SUITE_PARANOID_SLH_DSA.suite_id
+
+    observed_kem_providers.clear()
+    pkt_15_to_16 = qg_015.encrypt(b"hello from 0.15", peer_016.public_bundle, peer_015)
+    assert "FrodoKEM-1344-SHAKE" in observed_kem_providers
+    assert qg_016.inspect(pkt_15_to_16)["suite"]["suite_id_int"] == SUITE_PARANOID_SLH_DSA.suite_id
+
+    observed_kem_providers.clear()
+    assert qg_016.decrypt(pkt_15_to_16, peer_016, peer_015.public_bundle) == b"hello from 0.15"
+    assert "eFrodoKEM-1344-SHAKE" in observed_kem_providers
+
+    observed_kem_providers.clear()
+    pkt_16_to_15 = qg_016.encrypt(b"hello from 0.16", peer_015.public_bundle, peer_016)
+    assert "eFrodoKEM-1344-SHAKE" in observed_kem_providers
+
+    observed_kem_providers.clear()
+    assert qg_015.decrypt(pkt_16_to_15, peer_015, peer_016.public_bundle) == b"hello from 0.16"
+    assert "FrodoKEM-1344-SHAKE" in observed_kem_providers
+
+
+def test_cli_secure_passphrase_inputs_and_post_commit_legacy_error(tmp_path, monkeypatch):
+    runner = CliRunner()
+    alice_dir = tmp_path / "alice"
+    bob_dir = tmp_path / "bob"
+
+    # 1. --passphrase-stdin avoids passing secrets in CLI argv
+    res_a = runner.invoke(
+        cli,
+        ["genkeys", "-o", str(alice_dir), "--profile", "balanced", "--passphrase-stdin"],
+        input="stdin-secret\n",
+    )
+    assert res_a.exit_code == 0, res_a.output
+    assert "(encrypted)" in res_a.output
+
+    # 2. --passphrase-prompt with confirmation
+    res_b = runner.invoke(
+        cli,
+        ["genkeys", "-o", str(bob_dir), "--profile", "balanced", "--passphrase-prompt"],
+        input="prompt-secret\nprompt-secret\n",
+    )
+    assert res_b.exit_code == 0, res_b.output
+
+    # 3. Conflicting passphrase sources are rejected cleanly
+    conflict = runner.invoke(
+        cli,
+        [
+            "genkeys",
+            "-o",
+            str(tmp_path / "conflict"),
+            "--profile",
+            "balanced",
+            "--passphrase",
+            "a",
+            "--passphrase-stdin",
+        ],
+        input="b\n",
+    )
+    assert conflict.exit_code != 0
+    assert "Specify only one of" in conflict.output
+
+    # 4. Encrypt via --passphrase-stdin, decrypt via QUBITGUARD_PASSPHRASE envvar, sign via --passphrase-prompt
+    enc_file = tmp_path / "msg.enc"
+    res_enc = runner.invoke(
+        cli,
+        [
+            "encrypt",
+            "secret without argv",
+            "-k",
+            str(bob_dir / "public.qgk"),
+            "-s",
+            str(alice_dir / "private.qgk"),
+            "--passphrase-stdin",
+            "-o",
+            str(enc_file),
+        ],
+        input="stdin-secret\n",
+    )
+    assert res_enc.exit_code == 0, res_enc.output
+
+    res_dec = runner.invoke(
+        cli,
+        [
+            "decrypt",
+            str(enc_file),
+            "-k",
+            str(bob_dir / "private.qgk"),
+            "-s",
+            str(alice_dir / "public.qgk"),
+        ],
+        env={"QUBITGUARD_PASSPHRASE": "prompt-secret"},
+    )
+    assert res_dec.exit_code == 0, res_dec.output
+    assert "secret without argv" in res_dec.output
+
+    sig_file = tmp_path / "doc.sig"
+    res_sign = runner.invoke(
+        cli,
+        [
+            "sign",
+            "signed via prompt",
+            "-s",
+            str(alice_dir / "private.qgk"),
+            "--passphrase-prompt",
+            "-o",
+            str(sig_file),
+        ],
+        input="stdin-secret\n",
+    )
+    assert res_sign.exit_code == 0, res_sign.output
+    res_ver = runner.invoke(
+        cli,
+        ["verify", "signed via prompt", str(sig_file), "-k", str(alice_dir / "public.qgk")],
+    )
+    assert res_ver.exit_code == 0, res_ver.output
+    assert "Valid signature" in res_ver.output
+
+    # 5. If legacy .bin write fails AFTER v2 commit in default genkeys, report committed v2 paths
+    if (
+        "Kyber512" in oqs.get_enabled_kem_mechanisms()
+        and "Dilithium3" in oqs.get_enabled_sig_mechanisms()
+    ):
+        import builtins
+
+        real_open = builtins.open
+        fail_dir = tmp_path / "legacy_fail"
+
+        def fail_legacy_bin(file, mode="r", *args, **kwargs):
+            if str(file).endswith("kyber_private_key.bin") and "w" in mode:
+                raise OSError("simulated disk full on legacy write")
+            return real_open(file, mode, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", fail_legacy_bin)
+        res_partial = runner.invoke(cli, ["genkeys", "-o", str(fail_dir)])
+        assert res_partial.exit_code != 0
+        assert "Committed v2 keypair" in res_partial.output
+        assert str(fail_dir / "public.qgk") in res_partial.output
+        assert str(fail_dir / "private.qgk") in res_partial.output

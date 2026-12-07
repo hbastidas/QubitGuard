@@ -16,6 +16,7 @@ import json
 import os
 import struct
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
@@ -49,6 +50,8 @@ PACKET_V1_VERSION = b"\x01"
 KEYSTORE_AAD = b"QubitGuard-KeyStore-v2"
 PUBLIC_KEY_FORMAT = "qubitguard-public-key-v2"
 PRIVATE_KEY_FORMAT = "qubitguard-private-key-v2"
+KEYPAIR_LOCK_FILENAME = ".qubitguard-genkeys.lock"
+KEYPAIR_JOURNAL_FILENAME = ".qubitguard-rotation.json"
 
 SALT_LEN = 32
 IV_LEN = 12
@@ -71,6 +74,128 @@ _SCRYPT_R_MAX = 16
 _SCRYPT_P_MIN = 1
 _SCRYPT_P_MAX = 8
 _SCRYPT_MEMORY_MAX = 256 * 1024 * 1024
+
+
+def _remove_file_quietly(path: Optional[Path]) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _safe_dir_child(directory: Path, name: Optional[str]) -> Optional[Path]:
+    """Validate that *name* is a direct filename inside *directory* (no traversal)."""
+    if not isinstance(name, str) or not name:
+        return None
+    if name in (".", "..") or Path(name).name != name:
+        return None
+    return directory / name
+
+
+def _write_json_atomic(target: Path, data: dict, mode: int = 0o600) -> None:
+    """Atomically write *data* as JSON to *target* with fsync."""
+    payload = json.dumps(data, indent=2).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
+    )
+    try:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, mode)
+            except OSError:
+                pass
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        _remove_file_quietly(Path(tmp_name))
+        raise
+
+
+@contextmanager
+def keypair_lock(directory: Path):
+    """Acquire a cross-platform exclusive file lock for v2 keypair updates & recovery."""
+    # Keep the lock file in place so all writers/readers lock the same inode.
+    # Closing the handle releases the OS lock, including when the process exits.
+    with (directory / KEYPAIR_LOCK_FILENAME).open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def _recover_pending_rotation_locked(directory: Path) -> bool:
+    """Recover an interrupted v2 keypair rotation while holding *keypair_lock*.
+
+    Returns True if a pending rotation journal was found and recovered.
+    """
+    journal_path = directory / KEYPAIR_JOURNAL_FILENAME
+    if not journal_path.exists():
+        return False
+
+    try:
+        journal = json.loads(journal_path.read_text(encoding="utf-8"))
+        if not isinstance(journal, dict):
+            raise ValueError("rotation journal is not a JSON object")
+    except Exception as exc:
+        raise RuntimeError(
+            f"Corrupted keypair rotation journal at {journal_path}; "
+            "resolve or remove it after verifying keypair consistency"
+        ) from exc
+
+    priv_target = directory / "private.qgk"
+    priv_tmp = _safe_dir_child(directory, journal.get("priv_tmp"))
+    pub_tmp = _safe_dir_child(directory, journal.get("pub_tmp"))
+    priv_backup = _safe_dir_child(directory, journal.get("priv_backup"))
+    had_existing_priv = bool(journal.get("had_existing_priv", False))
+
+    priv_tmp_exists = priv_tmp is not None and priv_tmp.exists()
+    pub_tmp_exists = pub_tmp is not None and pub_tmp.exists()
+
+    if pub_tmp_exists and not priv_tmp_exists:
+        # Interrupted AFTER replacing private.qgk and BEFORE replacing public.qgk.
+        # Restore the prior private bundle (or remove the unpaired new private key).
+        if priv_backup is not None and priv_backup.exists():
+            os.replace(priv_backup, priv_target)
+        elif not had_existing_priv and priv_target.exists():
+            priv_target.unlink()
+        _remove_file_quietly(pub_tmp)
+    elif not pub_tmp_exists and not priv_tmp_exists:
+        # Both live files were already committed; clean up leftover backup.
+        _remove_file_quietly(priv_backup)
+    else:
+        # Neither live file was replaced yet (priv_tmp still present).
+        _remove_file_quietly(priv_tmp)
+        _remove_file_quietly(pub_tmp)
+        _remove_file_quietly(priv_backup)
+
+    _remove_file_quietly(journal_path)
+    return True
+
+
+def recover_pending_keypair_rotation(directory: Union[str, Path]) -> bool:
+    """Recover any interrupted v2 keypair rotation in *directory* before reading keys."""
+    dir_path = Path(directory)
+    if not (dir_path / KEYPAIR_JOURNAL_FILENAME).exists():
+        return False
+    with keypair_lock(dir_path):
+        return _recover_pending_rotation_locked(dir_path)
 
 
 def _b64e(data: bytes) -> str:
@@ -265,7 +390,10 @@ class PublicKeyBundle:
 
     @classmethod
     def load(cls, path: Union[str, Path]) -> "PublicKeyBundle":
-        return cls.from_json(Path(path).read_text(encoding="utf-8"))
+        target = Path(path)
+        if target.name == "public.qgk":
+            recover_pending_keypair_rotation(target.parent)
+        return cls.from_json(target.read_text(encoding="utf-8"))
 
 
 @dataclass
@@ -401,7 +529,10 @@ class Identity:
     def load_private(
         cls, path: Union[str, Path], passphrase: Optional[str] = None
     ) -> "Identity":
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        target = Path(path)
+        if target.name == "private.qgk":
+            recover_pending_keypair_rotation(target.parent)
+        data = json.loads(target.read_text(encoding="utf-8"))
         return cls.from_private_dict(data, passphrase=passphrase)
 
 
@@ -598,7 +729,10 @@ class QubitGuard:
         for suite in suites:
             for kem_alg in suite.kems:
                 if kem_alg not in kem_pub:
-                    priv, pub = generate_kem_keypair(kem_alg)
+                    provider_alg = self.registry.resolve_kem_provider(kem_alg)
+                    priv, pub = generate_kem_keypair(
+                        kem_alg, provider_algorithm=provider_alg
+                    )
                     kem_priv[kem_alg] = priv
                     kem_pub[kem_alg] = pub
             for sig_alg in suite.signatures:
@@ -672,6 +806,7 @@ class QubitGuard:
             kem_algorithms=suite.kems,
             recipient_public_keys=recipient_public.kem_public_keys,
             salt=salt,
+            provider_map=self.registry.kem_provider_map(suite),
         )
         kem_block = _encode_kem_block(kem_cts)
 
@@ -779,6 +914,7 @@ class QubitGuard:
             recipient_private_keys=recipient_identity.kem_private_keys,
             recipient_public_keys=recipient_identity.public_bundle.kem_public_keys,
             salt=salt,
+            provider_map=self.registry.kem_provider_map(suite),
         )
 
         # 3. Decrypt and verify AES-256-GCM tag + header AAD.
