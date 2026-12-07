@@ -15,10 +15,12 @@ import datetime
 import json
 import os
 import struct
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
+import oqs as OQS
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 try:
@@ -29,6 +31,7 @@ except ImportError:  # pragma: no cover - fallback for older cryptography
     _HAS_ARGON2 = False
 
 from .combiners import (
+    decode_multi_signature,
     generate_kem_keypair,
     generate_sig_keypair,
     hybrid_decapsulate,
@@ -49,6 +52,9 @@ PRIVATE_KEY_FORMAT = "qubitguard-private-key-v2"
 SALT_LEN = 32
 IV_LEN = 12
 TAG_LEN = 16
+V1_SALT_LEN = 16
+V1_KYBER512_CT_LEN = 768
+VALID_INSPECT_TYPES = ("auto", "packet", "signature", "v1-signature")
 
 
 def _b64e(data: bytes) -> str:
@@ -251,14 +257,36 @@ class Identity:
     ) -> Path:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(
-            json.dumps(self.to_private_dict(passphrase=passphrase), indent=2),
-            encoding="utf-8",
+        payload_bytes = json.dumps(
+            self.to_private_dict(passphrase=passphrase), indent=2
+        ).encode("utf-8")
+
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(out.parent), prefix=f".{out.name}.", suffix=".tmp"
         )
         try:
-            os.chmod(out, 0o600)
-        except OSError:
-            pass
+            if hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+            with os.fdopen(fd, "wb") as f:
+                fd = -1
+                f.write(payload_bytes)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, out)
+        except Exception:
+            if fd != -1:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         return out
 
     def save_public(self, path: Union[str, Path]) -> Path:
@@ -309,11 +337,87 @@ class Identity:
         return cls.from_private_dict(data, passphrase=passphrase)
 
 
+def _inspect_v1_signature(data: bytes, reg: CipherSuiteRegistry) -> dict:
+    if not data:
+        raise ValueError("Empty legacy v1 signature")
+    if "Dilithium3" in reg._enabled_sigs:
+        with OQS.Signature("Dilithium3") as sig:
+            expected_len = sig.details["length_signature"]
+        if len(data) != expected_len:
+            raise ValueError(
+                f"Invalid legacy v1 Dilithium3 signature length: "
+                f"expected {expected_len} bytes, got {len(data)}"
+            )
+    return {
+        "version": 1,
+        "packet_type": "signature",
+        "suite": {
+            "suite_id": "v1-legacy",
+            "name": "legacy-v1",
+            "profile": "legacy",
+            "kems": [],
+            "signatures": ["Dilithium3"],
+            "aead": "none",
+            "kdf": "none",
+            "security_level": 3,
+        },
+        "signature_count": 1,
+        "signature_block_size": len(data),
+        "total_size": len(data),
+    }
+
+
+def _inspect_v2_detached_signature(data: bytes, reg: CipherSuiteRegistry) -> dict:
+    if len(data) < 6:
+        raise ValueError("Truncated v2 detached signature")
+    (suite_id,) = struct.unpack("!H", data[4:6])
+    suite = reg.get_by_id(suite_id)
+    sig_block = data[6:]
+    sigs = decode_multi_signature(sig_block)
+    if len(sigs) != len(suite.signatures):
+        raise ValueError(
+            f"Invalid v2 signature count: expected {len(suite.signatures)}, got {len(sigs)}"
+        )
+    return {
+        "version": 2,
+        "packet_type": "signature",
+        "suite": suite.to_dict(),
+        "signature_count": len(sigs),
+        "signature_block_size": len(sig_block),
+        "total_size": len(data),
+    }
+
+
 def inspect_packet(
-    data: bytes, registry: Optional[CipherSuiteRegistry] = None
+    data: bytes,
+    registry: Optional[CipherSuiteRegistry] = None,
+    packet_type: str = "auto",
 ) -> dict:
-    """Inspect a QubitGuard v1 or v2 packet/signature without decrypting or needing keys."""
+    """Inspect a QubitGuard v1 or v2 packet/signature without decrypting or needing keys.
+
+    Args:
+        data: Raw packet or signature bytes.
+        registry: Optional ``CipherSuiteRegistry`` for suite lookup.
+        packet_type: One of ``"auto"``, ``"packet"``, ``"signature"``, or
+            ``"v1-signature"``. Pass ``"v1-signature"`` (or ``"signature"``)
+            when inspecting raw legacy v1 Dilithium3 signatures, which have
+            no header magic.
+    """
+    ptype = (packet_type or "auto").strip().lower()
+    if ptype not in VALID_INSPECT_TYPES:
+        raise ValueError(
+            f"Unknown packet_type '{packet_type}'. Valid types: {', '.join(VALID_INSPECT_TYPES)}"
+        )
+
     reg = registry or CipherSuiteRegistry()
+
+    if ptype == "v1-signature":
+        return _inspect_v1_signature(data, reg)
+
+    if ptype == "signature":
+        if is_v2_signature(data):
+            return _inspect_v2_detached_signature(data, reg)
+        return _inspect_v1_signature(data, reg)
 
     if is_v2_packet(data):
         if len(data) < 4 + 2 + 1 + SALT_LEN + IV_LEN + 1:
@@ -322,14 +426,28 @@ def inspect_packet(
         suite = reg.get_by_id(suite_id)
         offset = 7 + SALT_LEN + IV_LEN
         kem_cts, offset = _decode_kem_block(data, offset)
+        if len(kem_cts) != len(suite.kems):
+            raise ValueError(
+                f"Invalid v2 KEM ciphertext count: expected {len(suite.kems)}, got {len(kem_cts)}"
+            )
         if offset + TAG_LEN + 4 > len(data):
             raise ValueError("Truncated v2 packet body")
         offset += TAG_LEN
         (ciphertext_len,) = struct.unpack("!I", data[offset : offset + 4])
-        offset += 4 + ciphertext_len
-        if offset + 4 > len(data):
-            raise ValueError("Truncated v2 signature length")
+        offset += 4
+        if offset + ciphertext_len + 4 > len(data):
+            raise ValueError("Truncated v2 ciphertext or signature length")
+        offset += ciphertext_len
         (sig_block_len,) = struct.unpack("!I", data[offset : offset + 4])
+        offset += 4
+        if offset + sig_block_len != len(data):
+            raise ValueError("Invalid signature block length or trailing packet bytes")
+        sig_block = data[offset : offset + sig_block_len]
+        sigs = decode_multi_signature(sig_block)
+        if len(sigs) != len(suite.signatures):
+            raise ValueError(
+                f"Invalid v2 signature count: expected {len(suite.signatures)}, got {len(sigs)}"
+            )
         return {
             "version": 2,
             "packet_type": "encrypted",
@@ -338,39 +456,40 @@ def inspect_packet(
             "kem_count": len(kem_cts),
             "kem_ciphertext_sizes": [len(ct) for ct in kem_cts],
             "ciphertext_size": ciphertext_len,
+            "signature_count": len(sigs),
             "signature_block_size": sig_block_len,
             "total_size": len(data),
         }
 
-    if is_v2_signature(data):
-        if len(data) < 6:
-            raise ValueError("Truncated v2 detached signature")
-        (suite_id,) = struct.unpack("!H", data[4:6])
-        suite = reg.get_by_id(suite_id)
-        return {
-            "version": 2,
-            "packet_type": "signature",
-            "suite": suite.to_dict(),
-            "signature_block_size": len(data) - 6,
-            "total_size": len(data),
-        }
+    if ptype == "auto" and is_v2_signature(data):
+        return _inspect_v2_detached_signature(data, reg)
 
-    if len(data) >= 1 and data[:1] == PACKET_V1_VERSION:
-        return {
-            "version": 1,
-            "packet_type": "encrypted",
-            "suite": {
-                "suite_id": "v1-legacy",
-                "name": "legacy-v1",
-                "profile": "legacy",
-                "kems": ["Kyber512"],
-                "signatures": ["Dilithium3"],
-                "aead": "AES-256-GCM",
-                "kdf": "HKDF-SHA256",
-                "security_level": 1,
-            },
-            "total_size": len(data),
-        }
+    # Legacy v1 encrypted packet layout:
+    # version(1) || salt(16) || iv(12) || kyber512_ct(768) || tag(16) || ct_len(4) || ct || sig_len(4) || sig
+    v1_body_header_len = 1 + V1_SALT_LEN + IV_LEN + V1_KYBER512_CT_LEN + TAG_LEN
+    if len(data) >= v1_body_header_len + 8 and data[:1] == PACKET_V1_VERSION:
+        (ct_len,) = struct.unpack("!I", data[v1_body_header_len : v1_body_header_len + 4])
+        sig_len_offset = v1_body_header_len + 4 + ct_len
+        if sig_len_offset + 4 <= len(data):
+            (sig_len,) = struct.unpack("!I", data[sig_len_offset : sig_len_offset + 4])
+            if sig_len > 0 and sig_len_offset + 4 + sig_len == len(data):
+                return {
+                    "version": 1,
+                    "packet_type": "encrypted",
+                    "suite": {
+                        "suite_id": "v1-legacy",
+                        "name": "legacy-v1",
+                        "profile": "legacy",
+                        "kems": ["Kyber512"],
+                        "signatures": ["Dilithium3"],
+                        "aead": "AES-256-GCM",
+                        "kdf": "HKDF-SHA256",
+                        "security_level": 1,
+                    },
+                    "ciphertext_size": ct_len,
+                    "signature_block_size": sig_len,
+                    "total_size": len(data),
+                }
 
     raise ValueError("Unrecognized QubitGuard packet or signature format")
 
@@ -535,6 +654,10 @@ class QubitGuard:
             raise ValueError(
                 f"Cipher suite '{suite.name}' (0x{suite_id:04x}) is not permitted by recipient key policy"
             )
+        if suite_id not in sender_public.supported_suites:
+            raise ValueError(
+                f"Cipher suite '{suite.name}' (0x{suite_id:04x}) is not permitted by sender key policy"
+            )
 
         salt_start = 7
         iv_start = salt_start + SALT_LEN
@@ -606,8 +729,14 @@ class QubitGuard:
         data_bytes = bytes(data)
 
         suite: Optional[CipherSuite] = None
+        allowed_sender_suites = set(sender_identity.public_bundle.supported_suites)
         if profile is not None:
             candidate = self.registry.resolve_profile(profile)
+            if candidate.suite_id not in allowed_sender_suites:
+                raise ValueError(
+                    f"Cipher suite '{candidate.name}' (0x{candidate.suite_id:04x}) "
+                    f"is not permitted by sender key policy"
+                )
             if set(candidate.signatures).issubset(sender_identity.sig_private_keys.keys()):
                 suite = candidate
             else:
@@ -615,20 +744,28 @@ class QubitGuard:
                     f"Sender identity does not contain signing keys for profile '{profile}'"
                 )
         else:
-            # Prefer default suite of the identity if supported; otherwise match available keys.
+            # Prefer default suite of the identity if permitted and supported;
+            # otherwise match the first permitted suite with available keys.
             try:
                 default_suite = self.registry.get_by_id(
                     sender_identity.public_bundle.default_suite_id
                 )
-                if self.registry.is_suite_supported(default_suite) and set(
-                    default_suite.signatures
-                ).issubset(sender_identity.sig_private_keys.keys()):
+                if (
+                    default_suite.suite_id in allowed_sender_suites
+                    and self.registry.is_suite_supported(default_suite)
+                    and set(default_suite.signatures).issubset(
+                        sender_identity.sig_private_keys.keys()
+                    )
+                ):
                     suite = default_suite
             except ValueError:
                 pass
             if suite is None:
                 for sid in sender_identity.public_bundle.supported_suites:
-                    cand = self.registry.get_by_id(sid)
+                    try:
+                        cand = self.registry.get_by_id(sid)
+                    except ValueError:
+                        continue
                     if self.registry.is_suite_supported(cand) and set(
                         cand.signatures
                     ).issubset(sender_identity.sig_private_keys.keys()):
@@ -659,6 +796,8 @@ class QubitGuard:
             suite = self.registry.get_by_id(suite_id)
             if not self.registry.is_suite_supported(suite):
                 return False
+            if suite_id not in sender_public.supported_suites:
+                return False
             prefix = signature[:6]
             sig_block = signature[6:]
             return multi_verify(
@@ -670,6 +809,6 @@ class QubitGuard:
         except Exception:
             return False
 
-    def inspect(self, packet: bytes) -> dict:
+    def inspect(self, packet: bytes, packet_type: str = "auto") -> dict:
         """Inspect packet/signature metadata without decrypting."""
-        return inspect_packet(packet, registry=self.registry)
+        return inspect_packet(packet, registry=self.registry, packet_type=packet_type)

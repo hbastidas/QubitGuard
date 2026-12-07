@@ -47,9 +47,9 @@ def generate_kem_keypair(algorithm: str) -> Tuple[bytes, bytes]:
         )
         return priv_bytes, pub_bytes
 
-    kem = OQS.KeyEncapsulation(algorithm)
-    pub_bytes = kem.generate_keypair()
-    priv_bytes = kem.export_secret_key()
+    with OQS.KeyEncapsulation(algorithm) as kem:
+        pub_bytes = kem.generate_keypair()
+        priv_bytes = kem.export_secret_key()
     return priv_bytes, pub_bytes
 
 
@@ -65,8 +65,8 @@ def kem_encapsulate(algorithm: str, recipient_public_key: bytes) -> Tuple[bytes,
         )
         return ciphertext, shared_secret
 
-    kem = OQS.KeyEncapsulation(algorithm)
-    ciphertext, shared_secret = kem.encap_secret(recipient_public_key)
+    with OQS.KeyEncapsulation(algorithm) as kem:
+        ciphertext, shared_secret = kem.encap_secret(recipient_public_key)
     return ciphertext, shared_secret
 
 
@@ -79,8 +79,8 @@ def kem_decapsulate(
         eph_pub = X25519PublicKey.from_public_bytes(ciphertext)
         return priv.exchange(eph_pub)
 
-    kem = OQS.KeyEncapsulation(algorithm, secret_key=recipient_private_key)
-    return kem.decap_secret(ciphertext)
+    with OQS.KeyEncapsulation(algorithm, secret_key=recipient_private_key) as kem:
+        return kem.decap_secret(ciphertext)
 
 
 # ---------------------------------------------------------------------------
@@ -216,9 +216,9 @@ def generate_sig_keypair(algorithm: str) -> Tuple[bytes, bytes]:
         )
         return priv_bytes, pub_bytes
 
-    signer = OQS.Signature(algorithm)
-    pub_bytes = signer.generate_keypair()
-    priv_bytes = signer.export_secret_key()
+    with OQS.Signature(algorithm) as signer:
+        pub_bytes = signer.generate_keypair()
+        priv_bytes = signer.export_secret_key()
     return priv_bytes, pub_bytes
 
 
@@ -228,8 +228,8 @@ def sign_single(algorithm: str, message: bytes, private_key: bytes) -> bytes:
         priv = Ed25519PrivateKey.from_private_bytes(private_key)
         return priv.sign(message)
 
-    signer = OQS.Signature(algorithm, secret_key=private_key)
-    return signer.sign(message)
+    with OQS.Signature(algorithm, secret_key=private_key) as signer:
+        return signer.sign(message)
 
 
 def verify_single(
@@ -242,8 +242,8 @@ def verify_single(
             pub.verify(signature, message)
             return True
 
-        verifier = OQS.Signature(algorithm)
-        return bool(verifier.verify(message, signature, public_key))
+        with OQS.Signature(algorithm) as verifier:
+            return bool(verifier.verify(message, signature, public_key))
     except Exception:
         return False
 

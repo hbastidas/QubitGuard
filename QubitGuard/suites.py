@@ -176,7 +176,10 @@ class CipherSuiteRegistry:
         self._suites_by_id = {s.suite_id: s for s in suites}
 
     def is_suite_supported(self, suite: CipherSuite) -> bool:
-        """Return True iff every PQ algorithm in *suite* is enabled and suite is PQ-safe."""
+        """Return True iff *suite* is registered, PQ-safe, and locally enabled."""
+        registered = self._suites_by_id.get(suite.suite_id)
+        if registered is None or registered != suite:
+            return False
         if not suite.pq_kems or not suite.pq_signatures:
             # Never allow a classical-only suite.
             return False
@@ -242,22 +245,21 @@ class CipherSuiteRegistry:
     def suites_for_identity(self, profile: str = "high") -> Tuple[CipherSuite, ...]:
         """Return the concrete suite(s) an identity generated with *profile* should carry.
 
-        An ``auto`` identity carries keys for ``high`` and ``paranoid`` (and
-        ``balanced`` when supported) so encryption can transparently pick the
-        optimal suite per payload without regenerating keys.
+        An ``auto`` identity carries keys for all locally supported candidate
+        suites across ``high``, ``paranoid``, ``paranoid-archive``, and
+        ``balanced`` (including supported fallback variants) so encryption can
+        transparently pick the optimal suite per payload or peer policy without
+        regenerating keys.
         """
         normalized = (profile or "high").strip().lower()
         if normalized == "auto":
             selected = []
             seen_ids = set()
-            for p in ("high", "paranoid", "balanced"):
-                try:
-                    suite = self.resolve_profile(p)
-                except RuntimeError:
-                    continue
-                if suite.suite_id not in seen_ids:
-                    selected.append(suite)
-                    seen_ids.add(suite.suite_id)
+            for p in ("high", "paranoid", "paranoid-archive", "balanced"):
+                for suite in PROFILE_CANDIDATES[p]:
+                    if suite.suite_id not in seen_ids and self.is_suite_supported(suite):
+                        selected.append(suite)
+                        seen_ids.add(suite.suite_id)
             if not selected:
                 raise RuntimeError("No supported post-quantum suites available for 'auto' profile")
             return tuple(selected)

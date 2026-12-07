@@ -441,3 +441,248 @@ def test_cli_v2_transparent_workflow_and_inspect(tmp_path):
         )
         assert res_ver_bad.exit_code == 0
         assert "Invalid signature" in res_ver_bad.output
+
+
+# ---------------------------------------------------------------------------
+# 7. PR Review Regression Tests
+# ---------------------------------------------------------------------------
+
+def test_save_private_atomic_permissions_and_cleanup_on_failure(tmp_path, monkeypatch):
+    qg = QubitGuard(profile="balanced")
+    alice = qg.generate_identity(owner="alice")
+
+    # Failure during os.replace must clean up the temporary file and leave no destination.
+    target = tmp_path / "fail_private.qgk"
+
+    def boom(_src, _dst):
+        raise OSError("simulated atomic replace failure")
+
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError):
+        alice.save_private(target)
+    assert not target.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_oqs_handles_use_context_managers(monkeypatch):
+    import oqs as OQS
+    from QubitGuard import combiners
+
+    kem_exits = 0
+    sig_exits = 0
+    orig_kem = OQS.KeyEncapsulation
+    orig_sig = OQS.Signature
+
+    class TrackedKEM(orig_kem):
+        def __exit__(self, *args):
+            nonlocal kem_exits
+            kem_exits += 1
+            return super().__exit__(*args)
+
+    class TrackedSig(orig_sig):
+        def __exit__(self, *args):
+            nonlocal sig_exits
+            sig_exits += 1
+            return super().__exit__(*args)
+
+    monkeypatch.setattr(combiners.OQS, "KeyEncapsulation", TrackedKEM)
+    monkeypatch.setattr(combiners.OQS, "Signature", TrackedSig)
+
+    priv_k, pub_k = combiners.generate_kem_keypair("ML-KEM-768")
+    ct, ss1 = combiners.kem_encapsulate("ML-KEM-768", pub_k)
+    ss2 = combiners.kem_decapsulate("ML-KEM-768", ct, priv_k)
+    assert ss1 == ss2
+    assert kem_exits == 3
+
+    priv_s, pub_s = combiners.generate_sig_keypair("ML-DSA-65")
+    sig = combiners.sign_single("ML-DSA-65", b"hello", priv_s)
+    assert combiners.verify_single("ML-DSA-65", b"hello", sig, pub_s) is True
+    assert sig_exits == 3
+
+
+def test_inspect_rejects_truncated_and_trailing_v2_packets_and_signatures():
+    qg = QubitGuard(profile="balanced")
+    alice = qg.generate_identity(owner="alice")
+    bob = qg.generate_identity(owner="bob")
+
+    packet = qg.encrypt(b"integrity check", bob.public_bundle, alice)
+    # Valid packet inspects cleanly
+    meta = inspect_packet(packet)
+    assert meta["signature_count"] == 2
+
+    # Trailing bytes on encrypted packet must be rejected
+    with pytest.raises(ValueError):
+        inspect_packet(packet + b"\x00")
+
+    # Stripping signature block while retaining its length field must be rejected
+    sig_len = meta["signature_block_size"]
+    with pytest.raises(ValueError):
+        inspect_packet(packet[:-sig_len])
+
+    # Detached signature with no signature block must be rejected
+    empty_detached = b"QGS2" + struct.pack("!H", SUITE_HIGH.suite_id)
+    with pytest.raises(ValueError):
+        inspect_packet(empty_detached)
+
+    # Detached signature with wrong signature count (1 instead of 2) must be rejected
+    one_sig_detached = b"QGS2" + struct.pack("!H", SUITE_HIGH.suite_id) + encode_multi_signature([b"abc"])
+    with pytest.raises(ValueError):
+        inspect_packet(one_sig_detached)
+
+    # Truncated detached signature component must be rejected
+    valid_sig = qg.sign(b"hello", alice)
+    with pytest.raises(ValueError):
+        inspect_packet(valid_sig[:-5])
+
+
+def test_inspect_legacy_v1_detached_signature_and_no_misclassification(tmp_path):
+    cm = CryptoManager()
+    priv_sig, pub_sig = cm.generate_signing_pair()
+    cm.signing_private_key = priv_sig
+    cm.signing_public_key = pub_sig
+
+    v1_sig = cm.sign_data(b"legacy signed message")
+    meta = inspect_packet(v1_sig, packet_type="v1-signature")
+    assert meta["version"] == 1
+    assert meta["packet_type"] == "signature"
+    assert meta["suite"]["signatures"] == ["Dilithium3"]
+    assert meta["signature_block_size"] == len(v1_sig)
+
+    # A raw v1 signature starting with 0x01 must NOT be mislabeled as an encrypted v1 packet
+    fake_01_sig = b"\x01" + v1_sig[1:]
+    with pytest.raises(ValueError):
+        inspect_packet(fake_01_sig, packet_type="auto")
+    assert inspect_packet(fake_01_sig, packet_type="v1-signature")["packet_type"] == "signature"
+
+    # CLI inspect --type v1-signature works end-to-end
+    sig_path = tmp_path / "legacy.sig"
+    sig_path.write_bytes(v1_sig)
+    runner = CliRunner()
+    res = runner.invoke(cli, ["inspect", str(sig_path), "--type", "v1-signature", "--json-output"])
+    assert res.exit_code == 0, res.output
+    cli_meta = json.loads(res.output)
+    assert cli_meta["version"] == 1
+    assert cli_meta["packet_type"] == "signature"
+
+
+def test_sender_suite_policy_enforced_on_decrypt_sign_and_verify():
+    qg = QubitGuard(profile="auto")
+    alice = qg.generate_identity(owner="alice")
+    bob = qg.generate_identity(owner="bob")
+
+    # Produce a valid high-v2 packet and detached signature under Alice's initial policy
+    packet = qg.encrypt(b"policy test", bob.public_bundle, alice, profile="high")
+    detached = qg.sign(b"policy test", alice, profile="high")
+    assert inspect_packet(packet)["suite"]["suite_id_int"] == SUITE_HIGH.suite_id
+    assert inspect_packet(detached)["suite"]["suite_id_int"] == SUITE_HIGH.suite_id
+
+    # Restrict Alice's bundle policy to paranoid only while retaining her high keys
+    restricted_alice_pub = PublicKeyBundle(
+        profile="paranoid",
+        default_suite_id=SUITE_HIGH.suite_id,  # intentionally mismatched default
+        supported_suites=[SUITE_PARANOID.suite_id],
+        kem_public_keys=dict(alice.public_bundle.kem_public_keys),
+        sig_public_keys=dict(alice.public_bundle.sig_public_keys),
+        owner="alice",
+    )
+    restricted_alice = Identity(
+        public_bundle=restricted_alice_pub,
+        kem_private_keys=dict(alice.kem_private_keys),
+        sig_private_keys=dict(alice.sig_private_keys),
+    )
+
+    # Decrypt and verify MUST reject the high-v2 artifacts under the restricted sender policy
+    with pytest.raises(ValueError, match="sender key policy"):
+        qg.decrypt(packet, recipient_identity=bob, sender_public=restricted_alice_pub)
+    assert qg.verify(b"policy test", detached, restricted_alice_pub) is False
+
+    # Explicit signing with disallowed profile MUST fail
+    with pytest.raises(ValueError, match="sender key policy"):
+        qg.sign(b"policy test", restricted_alice, profile="high")
+
+    # Default signing MUST skip disallowed default_suite_id and pick allowed paranoid suite
+    allowed_sig = qg.sign(b"policy test", restricted_alice)
+    assert inspect_packet(allowed_sig)["suite"]["suite_id_int"] == SUITE_PARANOID.suite_id
+    assert qg.verify(b"policy test", allowed_sig, restricted_alice_pub) is True
+
+
+def test_registry_respects_allowed_suites_argument():
+    restricted_reg = CipherSuiteRegistry(suites=(SUITE_HIGH,))
+    assert restricted_reg.is_suite_supported(SUITE_HIGH) is True
+    assert restricted_reg.is_suite_supported(SUITE_BALANCED) is False
+    assert restricted_reg.resolve_profile("high") == SUITE_HIGH
+    with pytest.raises(RuntimeError):
+        restricted_reg.resolve_profile("balanced")
+
+
+def test_auto_identity_includes_archival_and_fallback_suites():
+    # Live auto identities can transparently negotiate paranoid-archive when archive=True
+    qg = QubitGuard(profile="auto")
+    alice = qg.generate_identity(owner="alice")
+    bob = qg.generate_identity(owner="bob")
+
+    from QubitGuard.suites import SUITE_PARANOID_ARCHIVE
+
+    assert SUITE_PARANOID_ARCHIVE.suite_id in alice.public_bundle.supported_suites
+    arch_packet = qg.encrypt(b"30-year archive", bob.public_bundle, alice, archive=True)
+    meta = qg.inspect(arch_packet)
+    assert meta["suite"]["profile"] == "paranoid-archive"
+    assert "Classic-McEliece-6960119f" in meta["suite"]["kems"]
+    assert qg.decrypt(arch_packet, bob, alice.public_bundle) == b"30-year archive"
+
+    # Registry with both primary and fallback enabled includes both in auto suites
+    reg = CipherSuiteRegistry(
+        enabled_kems={"ML-KEM-1024", "Kyber1024"},
+        enabled_sigs={"ML-DSA-87", "Dilithium5"},
+    )
+    auto_ids = {s.suite_id for s in reg.suites_for_identity("auto")}
+    assert SUITE_HIGH.suite_id in auto_ids
+    assert SUITE_HIGH_FALLBACK.suite_id in auto_ids
+
+
+def test_cli_legacy_genkeys_succeeds_without_v2_and_export_keys_respects_v2(tmp_path, monkeypatch):
+    from QubitGuard import cli as cli_module
+
+    runner = CliRunner()
+    # 1. Simulate liboqs without v2 profiles: default genkeys still creates legacy .bin keys
+    legacy_dir = tmp_path / "legacy_only"
+
+    class NoV2QubitGuard:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("Profile 'high' is not supported by the installed liboqs")
+
+    monkeypatch.setattr(cli_module, "QubitGuard", NoV2QubitGuard)
+    res_legacy = runner.invoke(cli, ["genkeys", "-o", str(legacy_dir)])
+    assert res_legacy.exit_code == 0, res_legacy.output
+    assert (legacy_dir / "kyber_public_key.bin").exists()
+    assert (legacy_dir / "dilithium_public_key.bin").exists()
+
+    # Explicit --profile MUST fail when v2 is unsupported
+    res_v2_fail = runner.invoke(cli, ["genkeys", "-o", str(tmp_path / "v2_fail"), "--profile", "high"])
+    assert res_v2_fail.exit_code != 0
+
+    # Restore real QubitGuard for export-keys test
+    monkeypatch.setattr(cli_module, "QubitGuard", QubitGuard)
+
+    # 2. Generate default keys (.bin + v2), then regenerate with --profile paranoid in same dir
+    mixed_dir = tmp_path / "mixed_keys"
+    assert runner.invoke(cli, ["genkeys", "-o", str(mixed_dir)]).exit_code == 0
+    assert runner.invoke(cli, ["genkeys", "-o", str(mixed_dir), "--profile", "paranoid"]).exit_code == 0
+
+    # Exporting to .qgk AND to .json must now export the newer paranoid v2 bundle, not stale .bin
+    out_qgk = tmp_path / "exported.qgk"
+    res_qgk = runner.invoke(cli, ["export-keys", str(out_qgk), "-k", str(mixed_dir)])
+    assert res_qgk.exit_code == 0, res_qgk.output
+    assert PublicKeyBundle.load(out_qgk).profile == "paranoid"
+
+    out_json = tmp_path / "exported.json"
+    res_json = runner.invoke(cli, ["export-keys", str(out_json), "-k", str(mixed_dir)])
+    assert res_json.exit_code == 0, res_json.output
+    assert PublicKeyBundle.load(out_json).profile == "paranoid"
+
+    # Explicit --format v1 still exports the legacy .bin keys when requested
+    out_v1 = tmp_path / "exported_v1.json"
+    res_v1 = runner.invoke(cli, ["export-keys", str(out_v1), "-k", str(mixed_dir), "--format", "v1"])
+    assert res_v1.exit_code == 0, res_v1.output
+    v1_data = json.loads(out_v1.read_text(encoding="utf-8"))
+    assert "public_key" in v1_data and "signing_public_key" in v1_data

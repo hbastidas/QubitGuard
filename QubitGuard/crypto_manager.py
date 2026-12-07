@@ -709,9 +709,9 @@ class AuditLog:
             logging.warning("Audit log entry %s uses an untrusted or missing public key", entry_id)
             return False
 
-        verifier = OQS.Signature(self.crypto_manager.signature_algorithm)
         try:
-            return verifier.verify(event.encode(), signature, matched_trusted_key)
+            with OQS.Signature(self.crypto_manager.signature_algorithm) as verifier:
+                return verifier.verify(event.encode(), signature, matched_trusted_key)
         except Exception as e:
             logging.error(f"Error verifying log entry: {e}")
             return False

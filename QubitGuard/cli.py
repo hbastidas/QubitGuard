@@ -13,6 +13,7 @@ Provides a transparent command-line interface supporting:
 import base64
 import datetime
 import json
+import os
 from pathlib import Path
 
 import click
@@ -22,6 +23,7 @@ from .hybrid import (
     Identity,
     PublicKeyBundle,
     QubitGuard,
+    VALID_INSPECT_TYPES,
     inspect_packet,
     is_v2_key_bundle_file,
     is_v2_packet,
@@ -86,19 +88,30 @@ def genkeys(output_dir, profile, passphrase, owner):
 
     owner_name = owner or output_dir.name.replace('_keys', '') or 'user'
     target_profile = (profile or 'high').lower()
+    explicit_v2 = profile is not None or passphrase is not None
 
-    # Always generate the unified v2 hybrid bundle.
-    qg = QubitGuard(profile=target_profile)
-    identity = qg.generate_identity(owner=owner_name, profile=target_profile)
-    pub_bundle_path = identity.save_public(output_dir / 'public.qgk')
-    priv_bundle_path = identity.save_private(
-        output_dir / 'private.qgk', passphrase=passphrase
-    )
+    identity = None
+    pub_bundle_path = None
+    priv_bundle_path = None
+    v2_skip_reason = None
+
+    try:
+        qg = QubitGuard(profile=target_profile)
+        identity = qg.generate_identity(owner=owner_name, profile=target_profile)
+        pub_bundle_path = identity.save_public(output_dir / 'public.qgk')
+        priv_bundle_path = identity.save_private(
+            output_dir / 'private.qgk', passphrase=passphrase
+        )
+    except RuntimeError as exc:
+        if explicit_v2:
+            raise click.ClickException(str(exc))
+        v2_skip_reason = str(exc)
 
     # Preserve legacy v1 .bin files when invoked without explicit v2 flags so
-    # existing scripts and v1 workflows remain 100% compatible.
+    # existing scripts and v1 workflows remain 100% compatible even if v2
+    # algorithms are not enabled in the local liboqs build.
     generated_legacy = False
-    if profile is None and passphrase is None:
+    if not explicit_v2:
         crypto_manager = CryptoManager()
         secret_key, public_key = crypto_manager.generate_key_exchange_pair()
         signing_private_key, signing_public_key = crypto_manager.generate_signing_pair()
@@ -112,14 +125,33 @@ def genkeys(output_dir, profile, passphrase, owner):
             with open(filepath, 'wb') as f:
                 f.write(key_data)
         generated_legacy = True
+    elif pub_bundle_path is not None:
+        # Ensure a newly generated explicit v2 bundle is strictly newer than any
+        # stale legacy .bin files left in the same directory.
+        stale_mtimes = [
+            p.stat().st_mtime_ns
+            for p in (
+                output_dir / 'kyber_public_key.bin',
+                output_dir / 'dilithium_public_key.bin',
+            )
+            if p.exists()
+        ]
+        if stale_mtimes:
+            v2_stat = pub_bundle_path.stat()
+            max_stale = max(stale_mtimes)
+            if v2_stat.st_mtime_ns <= max_stale:
+                os.utime(pub_bundle_path, ns=(v2_stat.st_atime_ns, max_stale + 1_000_000))
 
     click.echo("✅ Keys generated successfully:")
-    click.echo(f"   🛡️  Profile: {target_profile}")
-    click.echo(f"   🔑 KEM algorithms: {', '.join(identity.public_bundle.kem_public_keys.keys())}")
-    click.echo(f"   ✍️  Signature algorithms: {', '.join(identity.public_bundle.sig_public_keys.keys())}")
-    click.echo(f"   📄 Unified public bundle:  {pub_bundle_path}")
-    enc_label = " (encrypted with Argon2id)" if passphrase else ""
-    click.echo(f"   📄 Unified private bundle: {priv_bundle_path}{enc_label}")
+    if identity is not None:
+        click.echo(f"   🛡️  Profile: {target_profile}")
+        click.echo(f"   🔑 KEM algorithms: {', '.join(identity.public_bundle.kem_public_keys.keys())}")
+        click.echo(f"   ✍️  Signature algorithms: {', '.join(identity.public_bundle.sig_public_keys.keys())}")
+        click.echo(f"   📄 Unified public bundle:  {pub_bundle_path}")
+        enc_label = " (encrypted with Argon2id)" if passphrase else ""
+        click.echo(f"   📄 Unified private bundle: {priv_bundle_path}{enc_label}")
+    elif v2_skip_reason is not None:
+        click.echo(f"   ⚠️  Skipped optional v2 hybrid bundle: {v2_skip_reason}")
     if generated_legacy:
         click.echo(f"   📄 Kyber private key saved to: {output_dir}/kyber_private_key.bin")
         click.echo(f"   📄 Kyber public key saved to: {output_dir}/kyber_public_key.bin")
@@ -375,11 +407,17 @@ def verify(message, signature, public_key):
 @cli.command()
 @click.argument('packet_file', type=click.Path(exists=True))
 @click.option('--json-output', 'as_json', is_flag=True, default=False, help='Output inspection metadata as JSON')
-def inspect(packet_file, as_json):
+@click.option(
+    '--type', '-t', 'packet_type',
+    type=click.Choice(VALID_INSPECT_TYPES, case_sensitive=False),
+    default='auto',
+    help='Input type hint (use signature or v1-signature for raw legacy Dilithium3 signatures)',
+)
+def inspect(packet_file, as_json, packet_type):
     """Inspect a QubitGuard packet or signature without decrypting."""
     data = Path(packet_file).read_bytes()
     try:
-        info = inspect_packet(data)
+        info = inspect_packet(data, packet_type=packet_type)
     except ValueError as exc:
         raise click.ClickException(str(exc))
 
@@ -391,13 +429,15 @@ def inspect(packet_file, as_json):
     click.echo(f"🔍 QubitGuard Packet Inspection: {packet_file}")
     click.echo(f"   📦 Format version: v{info['version']} ({info['packet_type']})")
     click.echo(f"   🛡️  Profile / Suite: {suite['profile']} / {suite['name']} ({suite['suite_id']})")
-    click.echo(f"   🔑 KEMs:       {' + '.join(suite['kems'])}")
+    if suite['kems']:
+        click.echo(f"   🔑 KEMs:       {' + '.join(suite['kems'])}")
     click.echo(f"   ✍️  Signatures: {' + '.join(suite['signatures'])}")
     click.echo(f"   🔒 Symmetric:  {suite['aead']} / {suite['kdf']}")
     click.echo(f"   📏 Total size: {info['total_size']} bytes")
     if 'ciphertext_size' in info:
+        kem_part = f"KEMs={info['kem_ciphertext_sizes']} B, " if 'kem_ciphertext_sizes' in info else ""
         click.echo(
-            f"   📊 Breakdown:  KEMs={info['kem_ciphertext_sizes']} B, "
+            f"   📊 Breakdown:  {kem_part}"
             f"Payload={info['ciphertext_size']} B, "
             f"Signatures={info['signature_block_size']} B"
         )
@@ -409,7 +449,13 @@ def inspect(packet_file, as_json):
     '--key-dir', '-k', required=True, type=click.Path(exists=True),
     help='Directory containing your keys',
 )
-def export_keys(output_file, key_dir):
+@click.option(
+    '--format', '-f', 'export_format',
+    type=click.Choice(['auto', 'v2', 'v1'], case_sensitive=False),
+    default='auto',
+    help='Export format: auto (default), v2 (.qgk bundle), or v1 (legacy JSON)',
+)
+def export_keys(output_file, key_dir, export_format):
     """Export your public keys to a file for sharing."""
     key_dir = Path(key_dir)
 
@@ -417,31 +463,40 @@ def export_keys(output_file, key_dir):
     legacy_dilithium = key_dir / 'dilithium_public_key.bin'
     v2_public = key_dir / 'public.qgk'
 
-    if legacy_kyber.exists() and legacy_dilithium.exists():
-        key_paths = {
-            'public_key': legacy_kyber,
-            'signing_public_key': legacy_dilithium,
-        }
-        keys_data = {}
-        for key_type, path in key_paths.items():
-            with open(path, 'rb') as f:
-                keys_data[key_type] = f.read()
+    has_legacy = legacy_kyber.exists() and legacy_dilithium.exists()
+    has_v2 = v2_public.exists()
+    fmt = (export_format or 'auto').lower()
 
-        keys = {
-            'public_key': base64.b64encode(keys_data['public_key']).decode('utf-8'),
-            'signing_public_key': base64.b64encode(keys_data['signing_public_key']).decode('utf-8'),
-            'created_at': str(datetime.datetime.now()),
-            'owner': Path(key_dir).name.replace('_keys', ''),
-        }
-        with open(output_file, 'w', encoding='utf-8') as f:
-            json.dump(keys, f, indent=2)
+    if fmt == 'v2':
+        if not has_v2:
+            raise click.ClickException(f"No v2 public key bundle (public.qgk) found in {key_dir}")
+        use_v2 = True
+    elif fmt == 'v1':
+        if not has_legacy:
+            raise click.ClickException(f"No legacy v1 public keys (.bin) found in {key_dir}")
+        use_v2 = False
+    else:
+        if Path(output_file).suffix.lower() == '.qgk':
+            if not has_v2:
+                raise click.ClickException(
+                    f"No v2 public key bundle (public.qgk) found in {key_dir}"
+                )
+            use_v2 = True
+        elif has_v2 and has_legacy:
+            v2_mtime = v2_public.stat().st_mtime_ns
+            legacy_mtime = max(
+                legacy_kyber.stat().st_mtime_ns,
+                legacy_dilithium.stat().st_mtime_ns,
+            )
+            use_v2 = v2_mtime > legacy_mtime
+        elif has_v2:
+            use_v2 = True
+        elif has_legacy:
+            use_v2 = False
+        else:
+            raise click.ClickException(f"No QubitGuard public keys found in {key_dir}")
 
-        click.echo(f"✅ Public keys exported to: {output_file}")
-        click.echo(f"   👤 Owner: {keys['owner']}")
-        click.echo(f"   🕒 Created at: {keys['created_at']}")
-        return
-
-    if v2_public.exists():
+    if use_v2:
         bundle = PublicKeyBundle.load(v2_public)
         bundle.save(output_file)
         click.echo(f"✅ Public keys exported to: {output_file}")
@@ -450,7 +505,27 @@ def export_keys(output_file, key_dir):
         click.echo(f"   🕒 Created at: {bundle.created_at}")
         return
 
-    raise click.ClickException(f"No QubitGuard public keys found in {key_dir}")
+    key_paths = {
+        'public_key': legacy_kyber,
+        'signing_public_key': legacy_dilithium,
+    }
+    keys_data = {}
+    for key_type, path in key_paths.items():
+        with open(path, 'rb') as f:
+            keys_data[key_type] = f.read()
+
+    keys = {
+        'public_key': base64.b64encode(keys_data['public_key']).decode('utf-8'),
+        'signing_public_key': base64.b64encode(keys_data['signing_public_key']).decode('utf-8'),
+        'created_at': str(datetime.datetime.now()),
+        'owner': Path(key_dir).name.replace('_keys', ''),
+    }
+    with open(output_file, 'w', encoding='utf-8') as f:
+        json.dump(keys, f, indent=2)
+
+    click.echo(f"✅ Public keys exported to: {output_file}")
+    click.echo(f"   👤 Owner: {keys['owner']}")
+    click.echo(f"   🕒 Created at: {keys['created_at']}")
 
 
 @cli.command()
