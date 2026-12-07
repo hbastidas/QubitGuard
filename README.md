@@ -1,345 +1,185 @@
-# QubitGuard - Post-Quantum Cryptographic Tools
+# QubitGuard - Crypto-Agile Post-Quantum Cryptographic Tools
 
-QubitGuard is a Python package that provides post-quantum cryptographic tools for secure communication. It implements Kyber for key exchange and encryption, and Dilithium for digital signatures, making it resistant to potential quantum computer attacks.
+QubitGuard is a Python package providing **crypto-agile, multi-family hybrid post-quantum cryptography** for secure communication and long-term data protection.
+
+Instead of forcing users to pick individual algorithms or manage separate keys manually, QubitGuard automatically combines independent mathematical families (**classical ECC + NIST standardized lattices + unstructured lattices / code-based KEMs + hash-based signatures**) behind simple security profiles and self-describing `v2` packets, while preserving full backwards compatibility with legacy `v1` (`Kyber512` + `Dilithium3`) workflows.
 
 ## Features
 
-- **Post-Quantum Key Exchange**: Using Kyber algorithm
-- **Post-Quantum Digital Signatures**: Using Dilithium algorithm
-- **Secure Message Exchange**: End-to-end encrypted communication
-- **Key Management**: Export and import of public keys
-- **Command-Line Interface**: Easy-to-use CLI for all operations
+- **Transparent Multi-Family Hybrid Cryptography (`v2`)**:
+  - **Transcript-bound KEM Combiner (`HKDF-SHA512`)**: combines shared secrets from multiple KEM families so confidentiality holds as long as *at least one* KEM remains unbroken.
+  - **Strict Multi-Signatures**: signs with every signature scheme in the suite and requires *all* signatures to verify.
+  - **Self-Describing Anti-Downgrade Packets (`QGV2` / `QGS2`)**: authenticates the full header (`version`, `suite_id`, `salt`, `iv`, KEM ciphertexts) via `AES-256-GCM` AAD and covers it with digital signatures.
+- **High-Level Security Profiles**: choose `balanced`, `high`, `paranoid`, `paranoid-archive`, or `auto` — decryption and verification auto-detect the suite from the packet header with zero extra flags.
+- **Unified Encrypted Key Bundles (`.qgk`)**: single public/private bundle files per identity, with optional private-key encryption via **Argon2id + AES-256-GCM** (`0600` file permissions).
+- **Packet Inspection (`inspect`)**: inspect packet version, profile, algorithms, and size breakdown without decrypting.
+- **Legacy `v1` Compatibility**: continues supporting `CryptoManager`, `KeyManager`, `AuditLog`, and legacy `.bin` key/packet formats.
 
-## Installation
+## Security Profiles
 
-NOTE: Installs from this repository due to a Installs from this repository due to a dependency that does not exist in the Python Index package.
+Run `qubitguard profiles` to see the exact algorithms resolved on your local `liboqs` installation:
 
-```bash
-pip install qubitguard
-```
+| Profile | KEM Combiner (`HKDF-SHA512`) | Multi-Signature | Symmetric | Use Case |
+| --- | --- | --- | --- | --- |
+| `balanced` | `X25519` + `ML-KEM-768` | `Ed25519` + `ML-DSA-65` | `AES-256-GCM` | Fast NIST Level 3 hybrid |
+| `high` *(default)* | `X25519` + `ML-KEM-1024` | `Ed25519` + `ML-DSA-87` | `AES-256-GCM` | NIST Level 5 / CNSA 2.0 hybrid |
+| `paranoid` | `X25519` + `ML-KEM-1024` + `FrodoKEM-1344-SHAKE` | `Ed25519` + `SPHINCS+-SHA2-256f-simple` | `AES-256-GCM` | Multi-family defense-in-depth (adds unstructured lattice KEM + hash-based signature) |
+| `paranoid-archive` | `X25519` + `ML-KEM-1024` + `Classic-McEliece-6960119f` | `Ed25519` + `SPHINCS+-SHAKE-256s-simple` | `AES-256-GCM` | Long-term archival (adds code-based KEM + compact hash-based signature) |
+| `auto` | Multi-suite bundle | Multi-suite bundle | `AES-256-GCM` | Selects `high` for small payloads (`<= 64 KiB`), `paranoid` for large/archival payloads, and automatically negotiates the strongest mutually allowed suite |
 
-## Quick Start
-
-### 1. Generate Keys
-
-First, both parties need to generate their key pairs:
-
-```bash
-# Alice generates her keys
-python -m QubitGuard.cli genkeys --output-dir alice_keys
-
-# Bob generates his keys
-python -m QubitGuard.cli genkeys --output-dir bob_keys
-```
-
-### 2. Exchange Public Keys
-
-Export and share public keys:
-
-```bash
-# Alice exports her public keys
-python -m QubitGuard.cli export-keys alice_public.json --key-dir alice_keys
-
-# Bob exports his public keys
-python -m QubitGuard.cli export-keys bob_public.json --key-dir bob_keys
-
-# Alice imports Bob's public keys
-python -m QubitGuard.cli import-keys bob_public.json --output-dir alice/bob_keys
-
-# Bob imports Alice's public keys
-python -m QubitGuard.cli import-keys alice_public.json --output-dir bob/alice_keys
-```
-
-### 3. Send Encrypted Messages
-
-Send and receive encrypted messages:
-
-```bash
-# Alice sends a message to Bob
-python -m QubitGuard.cli encrypt "Hello Bob! This is a secret message." \
-    --public-key bob_keys/public_key.bin \
-    --signing-key alice_keys/signing_private_key.bin \
-    --output message_to_bob.enc
-
-# Bob decrypts Alice's message
-python -m QubitGuard.cli decrypt message_to_bob.enc \
-    --private-key bob_keys/private_key.bin \
-    --sender-signing-key alice_keys/signing_public_key.bin
-```
-
-## CLI Commands
-
-### `genkeys`
-Generate a new key pair for encryption and signing.
-```bash
-python -m QubitGuard.cli genkeys --output-dir <directory>
-```
-
-### `export-keys`
-Export public keys to share with others.
-```bash
-python -m QubitGuard.cli export-keys <output_file> --key-dir <directory>
-```
-
-### `import-keys`
-Import someone else's public keys.
-```bash
-python -m QubitGuard.cli import-keys <input_file> --output-dir <directory>
-```
-
-### `encrypt`
-Encrypt a message using recipient's public key.
-```bash
-python -m QubitGuard.cli encrypt <message> --public-key <key_file> --signing-key <key_file> --output <file>
-```
-
-### `decrypt`
-Decrypt a message using your private key.
-```bash
-python -m QubitGuard.cli decrypt <encrypted_file> --private-key <key_file> --sender-signing-key <key_file>
-```
-
-### `sign`
-Sign a message using your private signing key.
-```bash
-python -m QubitGuard.cli sign <message> --signing-key <key_file> --output <file>
-```
-
-### `verify`
-Verify a message's signature using the sender's public key.
-```bash
-python -m QubitGuard.cli verify <message> <signature> --public-key <key_file>
-```
-
-## Complete Demonstration: Alice and Bob's Secure Communication
-
-Here's a complete example showing how Alice and Bob can set up secure communication:
-
-### 1. Initial Setup
-
-```bash
-# Create directories for Alice and Bob
-mkdir -p alice_keys bob_keys
-
-# Generate keys for both parties
-python -m QubitGuard.cli genkeys --output-dir alice_keys
-python -m QubitGuard.cli genkeys --output-dir bob_keys
-```
-
-### 2. Exchange Public Keys
-
-```bash
-# Export public keys
-python -m QubitGuard.cli export-keys alice_public.json --key-dir alice_keys
-python -m QubitGuard.cli export-keys bob_public.json --key-dir bob_keys
-
-# Create directories for storing each other's keys
-mkdir -p alice_keys/bob_keys bob_keys/alice_keys
-
-# Import each other's public keys
-python -m QubitGuard.cli import-keys bob_public.json --output-dir alice_keys/bob_keys
-python -m QubitGuard.cli import-keys alice_public.json --output-dir bob_keys/alice_keys
-```
-
-### 3. Secure Communication
-
-```bash
-# Alice sends an encrypted message to Bob
-python -m QubitGuard.cli encrypt "Hello Bob! This is a secret message from Alice." \
-    --public-key alice_keys/bob_keys/public_key.bin \
-    --signing-key alice_keys/dilithium_private_key.bin \
-    --output alice_to_bob.enc
-
-# Bob decrypts and verifies Alice's message
-python -m QubitGuard.cli decrypt alice_to_bob.enc \
-    --private-key bob_keys/kyber_private_key.bin \
-    --sender-signing-key bob_keys/alice_keys/signing_public_key.bin
-
-# Bob replies to Alice
-python -m QubitGuard.cli encrypt "Hi Alice! I received your message. The secure communication works!" \
-    --public-key bob_keys/alice_keys/public_key.bin \
-    --signing-key bob_keys/dilithium_private_key.bin \
-    --output bob_to_alice.enc
-
-# Alice decrypts and verifies Bob's reply
-python -m QubitGuard.cli decrypt bob_to_alice.enc \
-    --private-key alice_keys/kyber_private_key.bin \
-    --sender-signing-key alice_keys/bob_keys/signing_public_key.bin
-```
-
-### 4. Additional Security Operations
-
-```bash
-# Alice signs a message
-python -m QubitGuard.cli sign "This message is authentically from Alice" \
-    --signing-key alice_keys/dilithium_private_key.bin \
-    --output alice_signature.bin
-
-# Bob verifies Alice's signature
-python -m QubitGuard.cli verify "This message is authentically from Alice" \
-    alice_signature.bin \
-    --public-key bob_keys/alice_keys/signing_public_key.bin
-```
-
-This demonstration shows:
-- Key generation and management
-- Public key exchange
-- Encrypted message exchange
-- Message signing and verification
-- Use of separate keys for encryption and signing
-- Full end-to-end secure communication workflow
-
-## Security Features
-
-- **Post-Quantum Security**: Resistant to attacks from both classical and quantum computers
-- **Perfect Forward Secrecy**: Each message uses unique encryption keys
-- **Message Authentication**: All messages are signed and verified
-- **Key Separation**: Different keys for encryption and signing
-
-## Roadmap - Future Improvements
-
-### 1. Documentation
-- Add Google/NumPy style docstrings to all functions
-- Create detailed Sphinx documentation
-- Add more advanced usage examples
-- Improve API documentation
-
-### 2. Distribution
-- Publish package to PyPI
-- Add CONTRIBUTING.md file for future contributors
-- Create CHANGELOG.md to track version changes
-- Improve installation and setup process
-
-### 3. Additional Features
-- Support for multiple post-quantum algorithms
-- Fallback functions to classical algorithms
-- More robust key management system with automatic rotation
-- Support for user groups (not just one-to-one communication)
-- Implement public key caching
-
-### 4. Security
-- Add more security tests
-- Implement stricter input validation
-- Add security auditing
-- Add key integrity checks
-- Improve logging and audit system
-
-### 5. CI/CD
-- Configure GitHub Actions for:
-  - Automated test execution
-  - Code coverage verification
-  - Static code analysis
-  - Automated deployment
-
-### 6. CLI Improvements
-- Add more useful commands
-- Improve error handling and user messages
-- Add interactive interface
-- Add support for configuration via file
-
-### 7. Performance
-- Optimize cryptographic operations
-- Add support for asynchronous operations
-- Improve memory handling for large data volumes
-- Implement parallel processing for intensive operations
-
-## Development
-
-### Running Tests
-
-```bash
-python -m pytest tests/
-```
-
-## License
-
-This project is licensed under the MIT License - see the LICENSE file for details.
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.ion
-- **Digital Signatures**: Implementation of post-quantum digital signatures
-- **Audit Logging**: Logging system to track all cryptographic operations
+> **No silent downgrade**: if the local `liboqs` build lacks an algorithm for a profile, QubitGuard only falls back within the same post-quantum security guarantee and never downgrades silently to classical-only cryptography. Recipient key bundles also enforce their declared `supported_suites` policy on decryption.
 
 ## Installation
 
 ### Prerequisites
 
 - Python 3.8 or higher
-- pip (Python package manager)
+- `liboqs` shared library (0.14.0+ recommended for `ML-KEM`, `ML-DSA`, `FrodoKEM`, `Classic-McEliece`, and `SPHINCS+`)
 
-### Basic Installation
-
-```bash
-pip install .
-```
-
-### Installation with Post-Quantum Support
+### Local / Development Installation
 
 ```bash
-pip install .[quantum]
+python -m venv .venv
+source .venv/bin/activate
+pip install --use-pep517 -e .
 ```
 
-## Basic Usage
+## Quick Start (v2 Transparent Workflow)
+
+### 1. Check Available Profiles
+
+```bash
+qubitguard profiles
+```
+
+### 2. Generate Unified Key Bundles (with Optional Passphrase Encryption)
+
+```bash
+# Alice generates an adaptive multi-suite identity protected with Argon2id
+qubitguard genkeys --profile auto --passphrase "alice-secret" -o alice_keys
+
+# Bob generates a paranoid multi-family identity
+qubitguard genkeys --profile paranoid --passphrase "bob-secret" -o bob_keys
+```
+
+Each directory receives a single shareable `public.qgk` and a private `private.qgk` (stored with `0600` permissions).
+
+### 3. Encrypt, Inspect, and Decrypt Transparently
+
+```bash
+# Alice encrypts to Bob — QubitGuard automatically negotiates Bob's paranoid suite
+qubitguard encrypt "Hello Bob! Quantum-resistant multi-family message." \
+    -k bob_keys/public.qgk \
+    -s alice_keys/private.qgk \
+    --passphrase "alice-secret" \
+    -o message_to_bob.enc
+
+# Inspect packet metadata without keys or decryption
+qubitguard inspect message_to_bob.enc
+
+# Bob decrypts and verifies — suite is auto-detected from the packet header
+qubitguard decrypt message_to_bob.enc \
+    -k bob_keys/private.qgk \
+    -s alice_keys/public.qgk \
+    --passphrase "bob-secret"
+```
+
+### 4. Detached Multi-Signatures
+
+```bash
+# Sign with all signature algorithms in the identity's suite
+qubitguard sign "Authentic document from Alice" \
+    -s alice_keys/private.qgk \
+    --passphrase "alice-secret" \
+    -o document.sig
+
+# Verify (requires ALL signatures in the suite to pass)
+qubitguard verify "Authentic document from Alice" document.sig \
+    -k alice_keys/public.qgk
+```
+
+## Python API (`v2`)
+
+```python
+from QubitGuard import QubitGuard
+
+# Choose "balanced", "high", "paranoid", "paranoid-archive", or "auto"
+qg = QubitGuard(profile="paranoid")
+
+alice = qg.generate_identity(owner="alice")
+bob = qg.generate_identity(owner="bob")
+
+# Save passphrase-protected private bundle and shareable public bundle
+alice.save_private("alice_private.qgk", passphrase="strong-passphrase")
+alice.save_public("alice_public.qgk")
+
+# Encrypt and multi-sign transparently
+packet = qg.encrypt(
+    b"Secret message protected across multiple cryptographic families",
+    recipient_public=bob.public_bundle,
+    sender_identity=alice,
+)
+
+# Inspect metadata without decrypting
+info = qg.inspect(packet)
+print(info["suite"]["name"], info["suite"]["kems"], info["suite"]["signatures"])
+
+# Decrypt and verify all signatures automatically
+plaintext = qg.decrypt(
+    packet,
+    recipient_identity=bob,
+    sender_public=alice.public_bundle,
+)
+assert plaintext == b"Secret message protected across multiple cryptographic families"
+```
+
+## CLI Reference
+
+- `qubitguard profiles` — list supported security profiles and resolved algorithms.
+- `qubitguard genkeys -o <dir> [--profile <profile>] [--passphrase <pass>] [--owner <name>]` — generate key bundles (also generates legacy `v1` `.bin` files when called without `--profile`/`--passphrase`).
+- `qubitguard encrypt <message> -k <recipient_public> -s <sender_private> [-o <file>] [--profile <profile>] [--archive] [--passphrase <pass>]` — encrypt and sign (auto-detects `v2` `.qgk` or legacy `v1` `.bin`).
+- `qubitguard decrypt <file> -k <recipient_private> -s <sender_public> [--passphrase <pass>]` — auto-detect `v1`/`v2` format, verify signatures, and decrypt.
+- `qubitguard sign <message> -s <sender_private> [-o <file>] [--profile <profile>] [--passphrase <pass>]` — create a detached signature.
+- `qubitguard verify <message> <sig_file> -k <sender_public>` — verify a detached signature (`v1` or `v2`).
+- `qubitguard inspect <file> [--json-output]` — inspect packet/signature version, profile, algorithms, and byte sizes without decrypting.
+- `qubitguard export-keys <output_file> --key-dir <dir>` — export public keys (`v2` `.qgk` or `v1` JSON).
+- `qubitguard import-keys <input_file> -o <dir>` — import public keys (`v2` `.qgk` or `v1` JSON).
+
+## Legacy `v1` API Compatibility
+
+Existing `v1` APIs (`CryptoManager`, `KeyManager`, `AuditLog`) remain fully supported:
 
 ```python
 from QubitGuard.crypto_manager import CryptoManager, KeyManager, AuditLog
 
-# Initialize components
 crypto_manager = CryptoManager()
 key_manager = KeyManager(crypto_manager)
 audit_log = AuditLog(crypto_manager)
 
-# Generate key pair for a user
 user_id = "user123"
-key_manager.generate_new_key_pair(user_id)
-private_key, public_key = key_manager.key_store[user_id]
+private_key, public_key = key_manager.generate_new_key_pair(user_id)
+sign_priv, sign_pub = crypto_manager.generate_signing_pair()
+crypto_manager.signing_private_key = sign_priv
+crypto_manager.signing_public_key = sign_pub
 
-# Encrypt data
-message = "Secret message"
-encrypted_message = crypto_manager.encrypt_data(message.encode(), public_key)
-
-# Decrypt data
-decrypted_message = crypto_manager.decrypt_data(
-    encrypted_message,
-    private_key,
-    crypto_manager.signing_public_key
-)
-
-# Log event
+encrypted = crypto_manager.encrypt_data(b"Secret message", public_key)
+decrypted = crypto_manager.decrypt_data(encrypted, private_key, sign_pub)
 audit_log.log_event("Encryption operation completed")
+audit_log.close()
 ```
 
-## Development
-
-### Development Environment Setup
+## Development & Testing
 
 ```bash
-# Create virtual environment
-python -m venv env
-source env/bin/activate  # On Linux/Mac
-env\Scripts\activate  # On Windows
-
-# Install in development mode
-pip install -e .[quantum]
-
-# Install development dependencies
-pip install pytest
+python -m pytest tests/ -v
 ```
 
-### Running Tests
+## Security Notes
 
-```bash
-python -m pytest test_crypto_suite.py -v
-```
-
-## Security
-
-- Private keys should never be shared or stored in plaintext
-- The audit log should be protected and backed up regularly
-- Keys should be rotated periodically
-- Keep the system and dependencies up to date
+- Always protect private key bundles on disk with `--passphrase` / `passphrase=...` (Argon2id + AES-256-GCM) or a Hardware Security Module (HSM).
+- Rotate identity keys periodically and protect audit log databases with backups and access controls.
+- Keep `liboqs`, `liboqs-python`, and `cryptography` up to date for side-channel and implementation fixes.
 
 ## License
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.

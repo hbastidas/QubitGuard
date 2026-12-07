@@ -1,181 +1,369 @@
 """
 CLI commands for QubitGuard operations.
 
-This module provides command-line interface for:
-- Key generation (public/private)
-- Message encryption
-- Message decryption
-- Signature verification
+Provides a transparent command-line interface supporting:
+- Unified multi-algorithm v2 key bundles (`.qgk`) with security profiles
+  (`balanced`, `high`, `paranoid`, `paranoid-archive`, `auto`) and optional
+  passphrase encryption (Argon2id + AES-256-GCM).
+- Automatic cipher-suite detection on decrypt and verify.
+- Packet/signature inspection without decrypting (`inspect`).
+- Full backwards compatibility with legacy v1 `.bin` key files and packets.
 """
 
-import click
 import base64
-import json
 import datetime
+import json
 from pathlib import Path
+
+import click
+
 from .crypto_manager import CryptoManager
+from .hybrid import (
+    Identity,
+    PublicKeyBundle,
+    QubitGuard,
+    inspect_packet,
+    is_v2_key_bundle_file,
+    is_v2_packet,
+    is_v2_signature,
+)
+from .suites import CipherSuiteRegistry, VALID_PROFILES
 
 
 @click.group()
 def cli():
-    """QubitGuard CLI - Post-quantum cryptographic tools."""
+    """QubitGuard CLI - Crypto-agile post-quantum cryptographic tools."""
     pass
 
+
 @cli.command()
-@click.option('--output-dir', '-o', default='.',
-              help='Directory to store the generated keys')
-def genkeys(output_dir):
-    """Generate a post-quantum key pair (public/private)."""
+def profiles():
+    """List available security profiles and resolved hybrid algorithm suites."""
+    registry = CipherSuiteRegistry()
+    available = registry.list_available_profiles()
+    click.echo("🔐 Available QubitGuard security profiles:")
+    for name, info in available.items():
+        if info.get("supported", True) is False:
+            click.echo(f"   • {name}: unavailable ({info.get('reason')})")
+            continue
+        kems = " + ".join(info["kems"])
+        sigs = " + ".join(info["signatures"])
+        click.echo(f"   • {name} ({info['name']}, suite {info['suite_id']}, NIST L{info['security_level']}):")
+        click.echo(f"       KEM:        {kems}")
+        click.echo(f"       Signatures: {sigs}")
+        click.echo(f"       Symmetric:  {info['aead']} / {info['kdf']}")
+    click.echo(
+        "   • auto: generates a multi-suite bundle and transparently selects 'high' "
+        "for small payloads or 'paranoid' for large/archival payloads."
+    )
+
+
+@cli.command()
+@click.option(
+    '--output-dir', '-o', default='.',
+    help='Directory to store the generated keys',
+)
+@click.option(
+    '--profile', '-p',
+    type=click.Choice(VALID_PROFILES, case_sensitive=False),
+    default=None,
+    help='Security profile for unified v2 hybrid key bundle (balanced, high, paranoid, paranoid-archive, auto)',
+)
+@click.option(
+    '--passphrase',
+    default=None,
+    help='Optional passphrase to encrypt the private key bundle with Argon2id + AES-256-GCM',
+)
+@click.option(
+    '--owner',
+    default=None,
+    help='Owner label embedded in the public key bundle',
+)
+def genkeys(output_dir, profile, passphrase, owner):
+    """Generate post-quantum key pairs (unified v2 hybrid bundle + v1 compatibility)."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Create a new CryptoManager instance
-    crypto_manager = CryptoManager()
-    
-    # Generate key exchange pair
-    secret_key, public_key = crypto_manager.generate_key_exchange_pair()
-    
-    # Generate signing pair
-    signing_private_key, signing_public_key = crypto_manager.generate_signing_pair()
-    
-    # Batch write all keys for better I/O performance
-    key_files = {
-        output_dir / 'kyber_private_key.bin': secret_key,
-        output_dir / 'kyber_public_key.bin': public_key,
-        output_dir / 'dilithium_private_key.bin': signing_private_key,
-        output_dir / 'dilithium_public_key.bin': signing_public_key
-    }
-    
-    for filepath, key_data in key_files.items():
-        with open(filepath, 'wb') as f:
-            f.write(key_data)
-    
+    owner_name = owner or output_dir.name.replace('_keys', '') or 'user'
+    target_profile = (profile or 'high').lower()
+
+    # Always generate the unified v2 hybrid bundle.
+    qg = QubitGuard(profile=target_profile)
+    identity = qg.generate_identity(owner=owner_name, profile=target_profile)
+    pub_bundle_path = identity.save_public(output_dir / 'public.qgk')
+    priv_bundle_path = identity.save_private(
+        output_dir / 'private.qgk', passphrase=passphrase
+    )
+
+    # Preserve legacy v1 .bin files when invoked without explicit v2 flags so
+    # existing scripts and v1 workflows remain 100% compatible.
+    generated_legacy = False
+    if profile is None and passphrase is None:
+        crypto_manager = CryptoManager()
+        secret_key, public_key = crypto_manager.generate_key_exchange_pair()
+        signing_private_key, signing_public_key = crypto_manager.generate_signing_pair()
+        key_files = {
+            output_dir / 'kyber_private_key.bin': secret_key,
+            output_dir / 'kyber_public_key.bin': public_key,
+            output_dir / 'dilithium_private_key.bin': signing_private_key,
+            output_dir / 'dilithium_public_key.bin': signing_public_key,
+        }
+        for filepath, key_data in key_files.items():
+            with open(filepath, 'wb') as f:
+                f.write(key_data)
+        generated_legacy = True
+
     click.echo("✅ Keys generated successfully:")
-    click.echo(f"   📄 Kyber private key saved to: {output_dir}/kyber_private_key.bin")
-    click.echo(f"   📄 Kyber public key saved to: {output_dir}/kyber_public_key.bin")
-    click.echo(f"   📄 Dilithium private key saved to: {output_dir}/dilithium_private_key.bin")
-    click.echo(f"   📄 Dilithium public key saved to: {output_dir}/dilithium_public_key.bin")
+    click.echo(f"   🛡️  Profile: {target_profile}")
+    click.echo(f"   🔑 KEM algorithms: {', '.join(identity.public_bundle.kem_public_keys.keys())}")
+    click.echo(f"   ✍️  Signature algorithms: {', '.join(identity.public_bundle.sig_public_keys.keys())}")
+    click.echo(f"   📄 Unified public bundle:  {pub_bundle_path}")
+    enc_label = " (encrypted with Argon2id)" if passphrase else ""
+    click.echo(f"   📄 Unified private bundle: {priv_bundle_path}{enc_label}")
+    if generated_legacy:
+        click.echo(f"   📄 Kyber private key saved to: {output_dir}/kyber_private_key.bin")
+        click.echo(f"   📄 Kyber public key saved to: {output_dir}/kyber_public_key.bin")
+        click.echo(f"   📄 Dilithium private key saved to: {output_dir}/dilithium_private_key.bin")
+        click.echo(f"   📄 Dilithium public key saved to: {output_dir}/dilithium_public_key.bin")
+
 
 @cli.command()
 @click.argument('message')
-@click.option('--public-key', '-k', required=True, type=click.Path(exists=True),
-              help='File containing recipient\'s public key')
-@click.option('--signing-key', '-s', required=True, type=click.Path(exists=True),
-              help='File containing your signing private key')
-@click.option('--output', '-o', default='message.enc',
-              help='Output file for the encrypted message')
-def encrypt(message, public_key, signing_key, output):
-    """Encrypt a message using recipient's public key."""
-    # Create a new CryptoManager instance for the sender
+@click.option(
+    '--public-key', '-k', required=True, type=click.Path(exists=True),
+    help="File containing recipient's public key bundle (.qgk) or legacy v1 public key (.bin)",
+)
+@click.option(
+    '--signing-key', '-s', required=True, type=click.Path(exists=True),
+    help="File containing your private key bundle (.qgk) or legacy v1 signing private key (.bin)",
+)
+@click.option(
+    '--output', '-o', default='message.enc',
+    help='Output file for the encrypted message',
+)
+@click.option(
+    '--profile', '-p',
+    type=click.Choice(VALID_PROFILES, case_sensitive=False),
+    default=None,
+    help='Optional preferred security profile (defaults to automatic selection)',
+)
+@click.option(
+    '--archive', is_flag=True, default=False,
+    help='Prefer archival multi-family suite when supported by key bundles',
+)
+@click.option(
+    '--passphrase', default=None,
+    help='Passphrase if your private key bundle is encrypted',
+)
+def encrypt(message, public_key, signing_key, output, profile, archive, passphrase):
+    """Encrypt and sign a message (auto-detects v2 bundles or legacy v1 keys)."""
+    pub_is_v2 = is_v2_key_bundle_file(public_key)
+    sig_is_v2 = is_v2_key_bundle_file(signing_key)
+
+    if pub_is_v2 or sig_is_v2:
+        if not (pub_is_v2 and sig_is_v2):
+            raise click.ClickException(
+                "Cannot mix v2 (.qgk) key bundles with legacy v1 (.bin) keys"
+            )
+        try:
+            recipient_bundle = PublicKeyBundle.load(public_key)
+            sender_identity = Identity.load_private(signing_key, passphrase=passphrase)
+            qg = QubitGuard(profile=profile or 'auto')
+            encrypted_data = qg.encrypt(
+                message.encode('utf-8'),
+                recipient_public=recipient_bundle,
+                sender_identity=sender_identity,
+                archive=archive,
+                profile=profile,
+            )
+        except Exception as exc:
+            raise click.ClickException(str(exc))
+
+        with open(output, 'wb') as f:
+            f.write(encrypted_data)
+
+        meta = inspect_packet(encrypted_data)
+        suite = meta['suite']
+        click.echo(f"✅ Encrypted message saved to: {output}")
+        click.echo(f"   🛡️  Suite: {suite['name']} ({suite['suite_id']})")
+        click.echo(f"   🔑 KEM: {' + '.join(suite['kems'])}")
+        click.echo(f"   ✍️  Signatures: {' + '.join(suite['signatures'])}")
+        return
+
+    # Legacy v1 path
     crypto_manager = CryptoManager()
-    
-    # Read keys
     with open(public_key, 'rb') as f:
         recipient_public_key = f.read()
-    
-    # Load sender's signing keys
     with open(signing_key, 'rb') as f:
         crypto_manager.signing_private_key = f.read()
-    # Load the corresponding public key
-    with open(Path(signing_key).parent / 'dilithium_public_key.bin', 'rb') as f:
-        crypto_manager.signing_public_key = f.read()
+    pub_sig_path = Path(signing_key).parent / 'dilithium_public_key.bin'
+    if pub_sig_path.exists():
+        with open(pub_sig_path, 'rb') as f:
+            crypto_manager.signing_public_key = f.read()
 
-    # Encrypt the message
     encrypted_data = crypto_manager.encrypt_data(
         message.encode('utf-8'),
-        recipient_public_key
+        recipient_public_key,
     )
-
-    # Save encrypted message
     with open(output, 'wb') as f:
         f.write(encrypted_data)
-    
+
     click.echo(f"✅ Encrypted message saved to: {output}")
+
 
 @cli.command()
 @click.argument('encrypted_file', type=click.Path(exists=True))
-@click.option('--private-key', '-k', required=True, type=click.Path(exists=True),
-              help='File containing your private key')
-@click.option('--sender-signing-key', '-s', required=True, type=click.Path(exists=True),
-              help='File containing sender\'s signing public key')
-def decrypt(encrypted_file, private_key, sender_signing_key):
-    """Decrypt a message using your private key."""
-    # Create a new CryptoManager instance for the recipient
-    crypto_manager = CryptoManager()
-    
-    # Read recipient's private key
-    with open(private_key, 'rb') as f:
-        recipient_private_key = f.read()
-    
-    # Read sender's signing public key
-    with open(sender_signing_key, 'rb') as f:
-        sender_public_key = f.read()
-    
-    # Read encrypted message
+@click.option(
+    '--private-key', '-k', required=True, type=click.Path(exists=True),
+    help='File containing your private key bundle (.qgk) or legacy v1 private key (.bin)',
+)
+@click.option(
+    '--sender-signing-key', '-s', required=True, type=click.Path(exists=True),
+    help="File containing sender's public key bundle (.qgk) or legacy v1 signing public key (.bin)",
+)
+@click.option(
+    '--passphrase', default=None,
+    help='Passphrase if your private key bundle is encrypted',
+)
+def decrypt(encrypted_file, private_key, sender_signing_key, passphrase):
+    """Decrypt and verify a message (auto-detects v1 or v2 suite from packet header)."""
     with open(encrypted_file, 'rb') as f:
         encrypted_data = f.read()
 
+    if is_v2_packet(encrypted_data):
+        try:
+            recipient_identity = Identity.load_private(private_key, passphrase=passphrase)
+            sender_bundle = PublicKeyBundle.load(sender_signing_key)
+            qg = QubitGuard(profile='auto')
+            decrypted_data = qg.decrypt(
+                encrypted_data,
+                recipient_identity=recipient_identity,
+                sender_public=sender_bundle,
+            )
+            meta = qg.inspect(encrypted_data)
+            suite = meta['suite']
+            click.echo("✅ Decrypted message:")
+            click.echo(f"   🛡️  Verified suite: {suite['name']} ({' + '.join(suite['kems'])} | {' + '.join(suite['signatures'])})")
+            click.echo(f"   📝 {decrypted_data.decode('utf-8')}")
+        except Exception as exc:
+            raise click.ClickException(f"Error decrypting: {exc}")
+        return
+
+    # Legacy v1 path
+    crypto_manager = CryptoManager()
+    with open(private_key, 'rb') as f:
+        recipient_private_key = f.read()
+    with open(sender_signing_key, 'rb') as f:
+        sender_public_key = f.read()
+
     try:
-        # Decrypt the message
         decrypted_data = crypto_manager.decrypt_data(
             encrypted_data,
             recipient_private_key,
-            sender_public_key
+            sender_public_key,
         )
-
         click.echo("✅ Decrypted message:")
         click.echo(f"   📝 {decrypted_data.decode('utf-8')}")
     except ValueError as e:
         click.echo(f"❌ Error decrypting: {str(e)}")
 
+
 @cli.command()
 @click.argument('message')
-@click.option('--signing-key', '-s', required=True, type=click.Path(exists=True),
-              help='File containing your signing private key')
-@click.option('--output', '-o', default='signature.bin',
-              help='Output file for the signature')
-def sign(message, signing_key, output):
-    """Sign a message using your private key."""
-    # Create a new CryptoManager instance
+@click.option(
+    '--signing-key', '-s', required=True, type=click.Path(exists=True),
+    help='File containing your private key bundle (.qgk) or legacy v1 signing private key (.bin)',
+)
+@click.option(
+    '--output', '-o', default='signature.bin',
+    help='Output file for the signature',
+)
+@click.option(
+    '--profile', '-p',
+    type=click.Choice(VALID_PROFILES, case_sensitive=False),
+    default=None,
+    help='Optional security profile when signing with a multi-suite bundle',
+)
+@click.option(
+    '--passphrase', default=None,
+    help='Passphrase if your private key bundle is encrypted',
+)
+def sign(message, signing_key, output, profile, passphrase):
+    """Sign a message (v2 multi-signature or legacy v1 Dilithium3)."""
+    if is_v2_key_bundle_file(signing_key):
+        try:
+            sender_identity = Identity.load_private(signing_key, passphrase=passphrase)
+            qg = QubitGuard(profile='auto')
+            signature = qg.sign(
+                message.encode('utf-8'),
+                sender_identity=sender_identity,
+                profile=profile,
+            )
+            with open(output, 'wb') as f:
+                f.write(signature)
+            meta = qg.inspect(signature)
+            suite = meta['suite']
+            click.echo(f"✅ Signature saved to: {output}")
+            click.echo(f"   ✍️  Suite: {suite['name']} ({' + '.join(suite['signatures'])})")
+        except Exception as exc:
+            raise click.ClickException(f"Error signing: {exc}")
+        return
+
     crypto_manager = CryptoManager()
-    
-    # Load signing private key
     with open(signing_key, 'rb') as f:
         crypto_manager.signing_private_key = f.read()
-    
-    try:
-        # Sign the message
-        signature = crypto_manager.sign_data(message.encode('utf-8'))
 
-        # Save signature
+    try:
+        signature = crypto_manager.sign_data(message.encode('utf-8'))
         with open(output, 'wb') as f:
             f.write(signature)
-        
         click.echo(f"✅ Signature saved to: {output}")
     except ValueError as e:
         click.echo(f"❌ Error signing: {str(e)}")
 
+
 @cli.command()
 @click.argument('message')
 @click.argument('signature', type=click.Path(exists=True))
-@click.option('--public-key', '-k', required=True, type=click.Path(exists=True),
-              help='File containing signer\'s public key')
+@click.option(
+    '--public-key', '-k', required=True, type=click.Path(exists=True),
+    help="File containing signer's public key bundle (.qgk) or legacy v1 public key (.bin)",
+)
 def verify(message, signature, public_key):
-    """Verify the signature of a message."""
-    # Create a new CryptoManager instance
-    crypto_manager = CryptoManager()
-    
-    # Read signature and public key
+    """Verify the signature of a message (auto-detects v2 multi-signature or v1)."""
     with open(signature, 'rb') as f:
         signature_data = f.read()
+
+    if is_v2_signature(signature_data):
+        try:
+            sender_bundle = PublicKeyBundle.load(public_key)
+            qg = QubitGuard(profile='auto')
+            is_valid = qg.verify(
+                message.encode('utf-8'),
+                signature_data,
+                sender_public=sender_bundle,
+            )
+        except Exception:
+            is_valid = False
+        if is_valid:
+            meta = inspect_packet(signature_data)
+            suite = meta['suite']
+            click.echo(
+                f"✅ Valid signature ({suite['name']}: {' + '.join(suite['signatures'])}): "
+                "The message is authentic"
+            )
+        else:
+            click.echo("❌ Invalid signature: The message may have been tampered with")
+        return
+
+    crypto_manager = CryptoManager()
     with open(public_key, 'rb') as f:
         public_key_data = f.read()
 
-    # Verify the signature
     is_valid = crypto_manager.verify_signature(
         message.encode('utf-8'),
         signature_data,
-        public_key_data
+        public_key_data,
     )
 
     if is_valid:
@@ -183,68 +371,119 @@ def verify(message, signature, public_key):
     else:
         click.echo("❌ Invalid signature: The message may have been tampered with")
 
+
+@cli.command()
+@click.argument('packet_file', type=click.Path(exists=True))
+@click.option('--json-output', 'as_json', is_flag=True, default=False, help='Output inspection metadata as JSON')
+def inspect(packet_file, as_json):
+    """Inspect a QubitGuard packet or signature without decrypting."""
+    data = Path(packet_file).read_bytes()
+    try:
+        info = inspect_packet(data)
+    except ValueError as exc:
+        raise click.ClickException(str(exc))
+
+    if as_json:
+        click.echo(json.dumps(info, indent=2))
+        return
+
+    suite = info['suite']
+    click.echo(f"🔍 QubitGuard Packet Inspection: {packet_file}")
+    click.echo(f"   📦 Format version: v{info['version']} ({info['packet_type']})")
+    click.echo(f"   🛡️  Profile / Suite: {suite['profile']} / {suite['name']} ({suite['suite_id']})")
+    click.echo(f"   🔑 KEMs:       {' + '.join(suite['kems'])}")
+    click.echo(f"   ✍️  Signatures: {' + '.join(suite['signatures'])}")
+    click.echo(f"   🔒 Symmetric:  {suite['aead']} / {suite['kdf']}")
+    click.echo(f"   📏 Total size: {info['total_size']} bytes")
+    if 'ciphertext_size' in info:
+        click.echo(
+            f"   📊 Breakdown:  KEMs={info['kem_ciphertext_sizes']} B, "
+            f"Payload={info['ciphertext_size']} B, "
+            f"Signatures={info['signature_block_size']} B"
+        )
+
+
 @cli.command()
 @click.argument('output_file', type=click.Path())
-@click.option('--key-dir', '-k', required=True, type=click.Path(exists=True),
-              help='Directory containing your keys')
+@click.option(
+    '--key-dir', '-k', required=True, type=click.Path(exists=True),
+    help='Directory containing your keys',
+)
 def export_keys(output_file, key_dir):
     """Export your public keys to a file for sharing."""
     key_dir = Path(key_dir)
-    
-    # Batch read public keys for better I/O performance
-    key_paths = {
-        'public_key': key_dir / 'kyber_public_key.bin',
-        'signing_public_key': key_dir / 'dilithium_public_key.bin'
-    }
-    
-    keys_data = {}
-    for key_type, path in key_paths.items():
-        with open(path, 'rb') as f:
-            keys_data[key_type] = f.read()
-    
-    # Create a dictionary with both public keys
-    keys = {
-        'public_key': base64.b64encode(keys_data['public_key']).decode('utf-8'),
-        'signing_public_key': base64.b64encode(keys_data['signing_public_key']).decode('utf-8'),
-        'created_at': str(datetime.datetime.now()),
-        'owner': Path(key_dir).name.replace('_keys', '')
-    }
-    
-    # Save as JSON
-    with open(output_file, 'w') as f:
-        json.dump(keys, f, indent=2)
-    
-    click.echo(f"✅ Public keys exported to: {output_file}")
-    click.echo(f"   👤 Owner: {keys['owner']}")
-    click.echo(f"   🕒 Created at: {keys['created_at']}")
-    click.echo("\n📋 Base64 Public Keys (copy and paste friendly):")
-    click.echo(f"   🔑 Kyber Public Key:\n{keys['public_key']}")
-    click.echo(f"   ✍️  Dilithium Public Key:\n{keys['signing_public_key']}")
+
+    legacy_kyber = key_dir / 'kyber_public_key.bin'
+    legacy_dilithium = key_dir / 'dilithium_public_key.bin'
+    v2_public = key_dir / 'public.qgk'
+
+    if legacy_kyber.exists() and legacy_dilithium.exists():
+        key_paths = {
+            'public_key': legacy_kyber,
+            'signing_public_key': legacy_dilithium,
+        }
+        keys_data = {}
+        for key_type, path in key_paths.items():
+            with open(path, 'rb') as f:
+                keys_data[key_type] = f.read()
+
+        keys = {
+            'public_key': base64.b64encode(keys_data['public_key']).decode('utf-8'),
+            'signing_public_key': base64.b64encode(keys_data['signing_public_key']).decode('utf-8'),
+            'created_at': str(datetime.datetime.now()),
+            'owner': Path(key_dir).name.replace('_keys', ''),
+        }
+        with open(output_file, 'w', encoding='utf-8') as f:
+            json.dump(keys, f, indent=2)
+
+        click.echo(f"✅ Public keys exported to: {output_file}")
+        click.echo(f"   👤 Owner: {keys['owner']}")
+        click.echo(f"   🕒 Created at: {keys['created_at']}")
+        return
+
+    if v2_public.exists():
+        bundle = PublicKeyBundle.load(v2_public)
+        bundle.save(output_file)
+        click.echo(f"✅ Public keys exported to: {output_file}")
+        click.echo(f"   👤 Owner: {bundle.owner}")
+        click.echo(f"   🛡️  Profile: {bundle.profile}")
+        click.echo(f"   🕒 Created at: {bundle.created_at}")
+        return
+
+    raise click.ClickException(f"No QubitGuard public keys found in {key_dir}")
+
 
 @cli.command()
 @click.argument('input_file', type=click.Path(exists=True))
-@click.option('--output-dir', '-o', required=True,
-              help='Directory to store the imported keys')
+@click.option(
+    '--output-dir', '-o', required=True,
+    help='Directory to store the imported keys',
+)
 def import_keys(input_file, output_dir):
-    """Import public keys from another user."""
+    """Import public keys from another user (supports v2 .qgk and legacy v1 JSON)."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    
-    # Read the JSON file
-    with open(input_file) as f:
+
+    if is_v2_key_bundle_file(input_file):
+        bundle = PublicKeyBundle.load(input_file)
+        out_path = bundle.save(output_dir / 'public.qgk')
+        click.echo(f"✅ Public keys imported to: {out_path}")
+        click.echo(f"   👤 Owner: {bundle.owner}")
+        click.echo(f"   🛡️  Profile: {bundle.profile}")
+        click.echo(f"   🕒 Created at: {bundle.created_at}")
+        return
+
+    with open(input_file, encoding='utf-8') as f:
         keys = json.load(f)
-    
-    # Extract and decode keys
+
     decoded_keys = {
         output_dir / 'public_key.bin': base64.b64decode(keys['public_key']),
-        output_dir / 'signing_public_key.bin': base64.b64decode(keys['signing_public_key'])
+        output_dir / 'signing_public_key.bin': base64.b64decode(keys['signing_public_key']),
     }
-    
-    # Batch write keys for better I/O performance
     for filepath, key_data in decoded_keys.items():
         with open(filepath, 'wb') as f:
             f.write(key_data)
-    
+
     click.echo(f"✅ Public keys imported to: {output_dir}")
     click.echo(f"   👤 Owner: {keys['owner']}")
     click.echo(f"   🕒 Created at: {keys['created_at']}")

@@ -269,17 +269,10 @@ class CryptoManager:
             packet_without_signature = (VERSION + salt + iv + kem_ciphertext + tag +
                                         encrypted_data_len + encrypted_data)
             
-            # Optimize logging to avoid unnecessary computation
-            if logging.getLogger().isEnabledFor(logging.INFO):
-                logging.info(f"Length of packet to sign: {len(packet_without_signature)}")
-                logging.info(f"Content of packet to sign: {list(packet_without_signature[:10])}...")
-            
             # Sign the complete packet (without the signature section)
             if use_quantum_safe:
                 # Sign the packet with the signing private key
                 signature = self.sign_data(packet_without_signature)
-                if logging.getLogger().isEnabledFor(logging.INFO):
-                    logging.info(f"Generated signature length: {len(signature)}")
             else:
                 signature = self.ecdsa_private_key.sign(packet_without_signature, ec.ECDSA(hashes.SHA256()))
             
@@ -373,16 +366,8 @@ class CryptoManager:
             
             # Verify the signature
             if use_quantum_safe:
-                # Optimize logging to avoid unnecessary computation
-                if logging.getLogger().isEnabledFor(logging.INFO):
-                    logging.info(f"Verifying signature with length: {len(signature)}")
-                    logging.info(f"Length of packet to verify: {len(packet_to_verify)}")
-                    logging.info(f"Content of packet to verify: {list(packet_to_verify[:10])}...")
-                    logging.info(f"Verifying with public key: {sender_public_key}")
                 if not self.verify_signature(packet_to_verify, signature, sender_public_key):
                     raise ValueError("Invalid signature: possible MITM attack")
-                if logging.getLogger().isEnabledFor(logging.INFO):
-                    logging.info("Signature verified successfully")
             else:
                 sender_public_key.verify(signature, packet_to_verify, ec.ECDSA(hashes.SHA256()))
             
