@@ -79,14 +79,21 @@ def _b64d(text: str) -> bytes:
     return base64.b64decode(text.encode("ascii"))
 
 
+def _parse_int_param(params: dict, key: str) -> int:
+    value = params[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"Parameter '{key}' must be an integer")
+    return value
+
+
 def _validate_kdf_params(kdf_name: str, params: dict) -> dict:
     if not isinstance(params, dict):
         raise ValueError(f"Invalid KDF parameters for {kdf_name}")
     try:
         if kdf_name == "argon2id":
-            iterations = int(params["iterations"])
-            lanes = int(params["lanes"])
-            memory_cost = int(params["memory_cost"])
+            iterations = _parse_int_param(params, "iterations")
+            lanes = _parse_int_param(params, "lanes")
+            memory_cost = _parse_int_param(params, "memory_cost")
             if not (_ARGON2_ITERATIONS_MIN <= iterations <= _ARGON2_ITERATIONS_MAX):
                 raise ValueError("Invalid Argon2id iterations parameter")
             if not (_ARGON2_LANES_MIN <= lanes <= _ARGON2_LANES_MAX):
@@ -99,9 +106,9 @@ def _validate_kdf_params(kdf_name: str, params: dict) -> dict:
                 "memory_cost": memory_cost,
             }
         if kdf_name == "scrypt":
-            n = int(params["n"])
-            r = int(params["r"])
-            p = int(params["p"])
+            n = _parse_int_param(params, "n")
+            r = _parse_int_param(params, "r")
+            p = _parse_int_param(params, "p")
             if n < _SCRYPT_N_MIN or n > _SCRYPT_N_MAX or (n & (n - 1)) != 0:
                 raise ValueError("Invalid scrypt n parameter")
             if not (_SCRYPT_R_MIN <= r <= _SCRYPT_R_MAX):
@@ -360,9 +367,8 @@ class Identity:
                 salt = _b64d(data["salt"])
                 iv = _b64d(data["iv"])
                 ciphertext = _b64d(data["ciphertext"])
-                kdf_params = _validate_kdf_params(data["kdf"], data["kdf_params"])
                 key = _derive_keystore_key(
-                    passphrase, salt, data["kdf"], kdf_params
+                    passphrase, salt, data["kdf"], data["kdf_params"]
                 )
                 plaintext = AESGCM(key).decrypt(iv, ciphertext, KEYSTORE_AAD)
                 payload = json.loads(plaintext.decode("utf-8"))

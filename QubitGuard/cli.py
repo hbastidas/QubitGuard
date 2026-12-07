@@ -103,6 +103,8 @@ def genkeys(output_dir, profile, passphrase, owner):
         priv_bundle_path = identity.save_private(
             output_dir / 'private.qgk', passphrase=passphrase
         )
+    except ValueError as exc:
+        raise click.ClickException(str(exc))
     except RuntimeError as exc:
         if explicit_v2:
             raise click.ClickException(str(exc))
@@ -242,9 +244,9 @@ def encrypt(message, public_key, signing_key, output, profile, archive, passphra
         return
 
     # Legacy v1 path
-    if profile is not None or archive:
+    if profile is not None or archive or passphrase is not None:
         raise click.ClickException(
-            "Legacy v1 encryption does not support --profile/--archive; use v2 .qgk key bundles"
+            "Legacy v1 encryption does not support --profile/--archive/--passphrase; use v2 .qgk key bundles"
         )
     crypto_manager = CryptoManager()
     with open(public_key, 'rb') as f:
@@ -305,6 +307,10 @@ def decrypt(encrypted_file, private_key, sender_signing_key, passphrase):
         return
 
     # Legacy v1 path
+    if passphrase is not None:
+        raise click.ClickException(
+            "Legacy v1 decryption does not support --passphrase; use v2 .qgk key bundles"
+        )
     crypto_manager = CryptoManager()
     with open(private_key, 'rb') as f:
         recipient_private_key = f.read()

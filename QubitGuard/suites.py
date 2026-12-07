@@ -360,11 +360,12 @@ class CipherSuiteRegistry:
             )
 
         # For auto profile, transparently negotiate the strongest mutually compatible suite.
-        preference_order = (
-            ("paranoid-archive", "paranoid", "high", "balanced")
-            if archive or (payload_size is not None and payload_size > AUTO_PARANOID_PAYLOAD_THRESHOLD)
-            else ("high", "paranoid", "balanced", "paranoid-archive")
-        )
+        if archive:
+            preference_order = ("paranoid-archive", "paranoid", "high", "balanced")
+        elif payload_size is not None and payload_size > AUTO_PARANOID_PAYLOAD_THRESHOLD:
+            preference_order = ("paranoid", "paranoid-archive", "high", "balanced")
+        else:
+            preference_order = ("high", "paranoid", "balanced", "paranoid-archive")
         for p in preference_order:
             for suite in PROFILE_CANDIDATES[p]:
                 if is_usable(suite):

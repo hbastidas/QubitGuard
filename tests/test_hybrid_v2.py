@@ -320,6 +320,14 @@ def test_key_bundle_rejects_empty_passphrase_and_excessive_kdf_params(tmp_path):
     with pytest.raises(ValueError, match="Failed to decrypt private key bundle"):
         Identity.load_private(priv_path, passphrase="valid-passphrase")
 
+    tampered_bool = json.loads(priv_path.read_text(encoding="utf-8"))
+    tampered_bool["kdf_params"]["memory_cost"] = 65536
+    tampered_bool["kdf_params"]["iterations"] = True
+    priv_path.write_text(json.dumps(tampered_bool), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Failed to decrypt private key bundle"):
+        Identity.load_private(priv_path, passphrase="valid-passphrase")
+
 
 # ---------------------------------------------------------------------------
 # 5. Backwards compatibility with legacy v1 packets
@@ -828,7 +836,53 @@ def test_cli_rejects_v2_only_options_with_legacy_keys(tmp_path):
         ],
     )
     assert enc.exit_code != 0
-    assert "--profile/--archive" in enc.output
+    assert "--profile/--archive/--passphrase" in enc.output
+
+    enc_pw = runner.invoke(
+        cli,
+        [
+            "encrypt",
+            "legacy message",
+            "-k",
+            str(recipient_pub_path),
+            "-s",
+            str(signer_priv_path),
+            "--passphrase",
+            "secret",
+        ],
+    )
+    assert enc_pw.exit_code != 0
+    assert "--passphrase" in enc_pw.output
+
+    v1_pkt_path = tmp_path / "legacy.enc"
+    cm.signing_private_key = sig_priv
+    cm.signing_public_key = sig_pub
+    v1_pkt_path.write_bytes(cm.encrypt_data(b"legacy message", rec_pub))
+    rec_priv_path = tmp_path / "recipient_priv.bin"
+    rec_priv_path.write_bytes(rec_priv)
+
+    dec_pw = runner.invoke(
+        cli,
+        [
+            "decrypt",
+            str(v1_pkt_path),
+            "-k",
+            str(rec_priv_path),
+            "-s",
+            str(signer_pub_path),
+            "--passphrase",
+            "secret",
+        ],
+    )
+    assert dec_pw.exit_code != 0
+    assert "--passphrase" in dec_pw.output
+
+    empty_pw = runner.invoke(
+        cli,
+        ["genkeys", "-o", str(tmp_path / "empty_pw"), "--passphrase", ""],
+    )
+    assert empty_pw.exit_code != 0
+    assert "Passphrase cannot be empty" in empty_pw.output
 
     sign_res = runner.invoke(
         cli,
