@@ -56,6 +56,20 @@ V1_SALT_LEN = 16
 V1_KYBER512_CT_LEN = 768
 VALID_INSPECT_TYPES = ("auto", "packet", "signature", "v1-signature")
 
+_ARGON2_ITERATIONS_MIN = 1
+_ARGON2_ITERATIONS_MAX = 10
+_ARGON2_LANES_MIN = 1
+_ARGON2_LANES_MAX = 8
+_ARGON2_MEMORY_MIN = 8 * 1024
+_ARGON2_MEMORY_MAX = 256 * 1024
+
+_SCRYPT_N_MIN = 2**14
+_SCRYPT_N_MAX = 2**20
+_SCRYPT_R_MIN = 1
+_SCRYPT_R_MAX = 16
+_SCRYPT_P_MIN = 1
+_SCRYPT_P_MAX = 8
+
 
 def _b64e(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
@@ -65,7 +79,43 @@ def _b64d(text: str) -> bytes:
     return base64.b64decode(text.encode("ascii"))
 
 
+def _validate_kdf_params(kdf_name: str, params: dict) -> dict:
+    if not isinstance(params, dict):
+        raise ValueError(f"Invalid KDF parameters for {kdf_name}")
+    try:
+        if kdf_name == "argon2id":
+            iterations = int(params["iterations"])
+            lanes = int(params["lanes"])
+            memory_cost = int(params["memory_cost"])
+            if not (_ARGON2_ITERATIONS_MIN <= iterations <= _ARGON2_ITERATIONS_MAX):
+                raise ValueError("Invalid Argon2id iterations parameter")
+            if not (_ARGON2_LANES_MIN <= lanes <= _ARGON2_LANES_MAX):
+                raise ValueError("Invalid Argon2id lanes parameter")
+            if not (_ARGON2_MEMORY_MIN <= memory_cost <= _ARGON2_MEMORY_MAX):
+                raise ValueError("Invalid Argon2id memory_cost parameter")
+            return {
+                "iterations": iterations,
+                "lanes": lanes,
+                "memory_cost": memory_cost,
+            }
+        if kdf_name == "scrypt":
+            n = int(params["n"])
+            r = int(params["r"])
+            p = int(params["p"])
+            if n < _SCRYPT_N_MIN or n > _SCRYPT_N_MAX or (n & (n - 1)) != 0:
+                raise ValueError("Invalid scrypt n parameter")
+            if not (_SCRYPT_R_MIN <= r <= _SCRYPT_R_MAX):
+                raise ValueError("Invalid scrypt r parameter")
+            if not (_SCRYPT_P_MIN <= p <= _SCRYPT_P_MAX):
+                raise ValueError("Invalid scrypt p parameter")
+            return {"n": n, "r": r, "p": p}
+    except (KeyError, TypeError, ValueError):
+        raise ValueError(f"Invalid KDF parameters for {kdf_name}")
+    raise ValueError(f"Unsupported keystore KDF: {kdf_name}")
+
+
 def _derive_keystore_key(passphrase: str, salt: bytes, kdf_name: str, params: dict) -> bytes:
+    params = _validate_kdf_params(kdf_name, params)
     password_bytes = passphrase.encode("utf-8")
     if kdf_name == "argon2id":
         if not _HAS_ARGON2:
@@ -222,7 +272,9 @@ class Identity:
 
     def to_private_dict(self, passphrase: Optional[str] = None) -> dict:
         payload = self._raw_private_payload()
-        if passphrase:
+        if passphrase is not None:
+            if passphrase == "":
+                raise ValueError("Passphrase cannot be empty")
             salt = os.urandom(16)
             iv = os.urandom(IV_LEN)
             if _HAS_ARGON2:
@@ -308,8 +360,9 @@ class Identity:
                 salt = _b64d(data["salt"])
                 iv = _b64d(data["iv"])
                 ciphertext = _b64d(data["ciphertext"])
+                kdf_params = _validate_kdf_params(data["kdf"], data["kdf_params"])
                 key = _derive_keystore_key(
-                    passphrase, salt, data["kdf"], data["kdf_params"]
+                    passphrase, salt, data["kdf"], kdf_params
                 )
                 plaintext = AESGCM(key).decrypt(iv, ciphertext, KEYSTORE_AAD)
                 payload = json.loads(plaintext.decode("utf-8"))
@@ -503,8 +556,12 @@ class QubitGuard:
         registry: Optional[CipherSuiteRegistry] = None,
     ):
         self.registry = registry or CipherSuiteRegistry()
-        # Validate profile early so typos fail fast.
-        self.registry.resolve_profile(profile)
+        normalized = profile.strip().lower()
+        # Validate profile early so typos fail fast. Allow signature-only environments.
+        try:
+            self.registry.resolve_profile(normalized)
+        except RuntimeError:
+            self.registry.resolve_signature_profile(normalized)
         self.profile = profile.strip().lower()
 
     def available_profiles(self) -> dict:
@@ -730,8 +787,9 @@ class QubitGuard:
 
         suite: Optional[CipherSuite] = None
         allowed_sender_suites = set(sender_identity.public_bundle.supported_suites)
-        if profile is not None:
-            candidate = self.registry.resolve_profile(profile)
+        normalized_profile = profile.strip().lower() if profile is not None else None
+        if normalized_profile is not None and normalized_profile != "auto":
+            candidate = self.registry.resolve_signature_profile(normalized_profile)
             if candidate.suite_id not in allowed_sender_suites:
                 raise ValueError(
                     f"Cipher suite '{candidate.name}' (0x{candidate.suite_id:04x}) "
@@ -752,7 +810,7 @@ class QubitGuard:
                 )
                 if (
                     default_suite.suite_id in allowed_sender_suites
-                    and self.registry.is_suite_supported(default_suite)
+                    and self.registry.is_signature_suite_supported(default_suite)
                     and set(default_suite.signatures).issubset(
                         sender_identity.sig_private_keys.keys()
                     )
@@ -766,7 +824,7 @@ class QubitGuard:
                         cand = self.registry.get_by_id(sid)
                     except ValueError:
                         continue
-                    if self.registry.is_suite_supported(cand) and set(
+                    if self.registry.is_signature_suite_supported(cand) and set(
                         cand.signatures
                     ).issubset(sender_identity.sig_private_keys.keys()):
                         suite = cand
@@ -794,7 +852,7 @@ class QubitGuard:
         try:
             (suite_id,) = struct.unpack("!H", signature[4:6])
             suite = self.registry.get_by_id(suite_id)
-            if not self.registry.is_suite_supported(suite):
+            if not self.registry.is_signature_suite_supported(suite):
                 return False
             if suite_id not in sender_public.supported_suites:
                 return False

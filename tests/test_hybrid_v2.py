@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import struct
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
@@ -25,6 +26,7 @@ from QubitGuard import (
 from QubitGuard.cli import cli
 from QubitGuard.combiners import combine_kem_secrets, decode_multi_signature, encode_multi_signature
 from QubitGuard.suites import AUTO_PARANOID_PAYLOAD_THRESHOLD, SUITE_HIGH_FALLBACK
+from QubitGuard.combiners import generate_sig_keypair
 
 
 def _flip_byte(data: bytes, index: int) -> bytes:
@@ -300,6 +302,23 @@ def test_key_bundle_persistence_and_passphrase_protection(tmp_path):
 
     packet = qg.encrypt(b"mensaje con keystore cifrado", loaded_pub, loaded_alice)
     assert qg.decrypt(packet, loaded_alice, loaded_pub) == b"mensaje con keystore cifrado"
+
+
+def test_key_bundle_rejects_empty_passphrase_and_excessive_kdf_params(tmp_path):
+    qg = QubitGuard(profile="high")
+    alice = qg.generate_identity(owner="alice")
+
+    with pytest.raises(ValueError, match="Passphrase cannot be empty"):
+        alice.to_private_dict(passphrase="")
+
+    priv_path = tmp_path / "alice_private.qgk"
+    alice.save_private(priv_path, passphrase="valid-passphrase")
+    tampered = json.loads(priv_path.read_text(encoding="utf-8"))
+    tampered["kdf_params"]["memory_cost"] = 10**9
+    priv_path.write_text(json.dumps(tampered), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Failed to decrypt private key bundle"):
+        Identity.load_private(priv_path, passphrase="valid-passphrase")
 
 
 # ---------------------------------------------------------------------------
@@ -605,6 +624,52 @@ def test_sender_suite_policy_enforced_on_decrypt_sign_and_verify():
     assert inspect_packet(allowed_sig)["suite"]["suite_id_int"] == SUITE_PARANOID.suite_id
     assert qg.verify(b"policy test", allowed_sig, restricted_alice_pub) is True
 
+    # profile=auto must use permitted sender suites instead of global profile resolution
+    allowed_sig_auto = qg.sign(b"policy test", restricted_alice, profile="auto")
+    assert inspect_packet(allowed_sig_auto)["suite"]["suite_id_int"] == SUITE_PARANOID.suite_id
+    assert qg.verify(b"policy test", allowed_sig_auto, restricted_alice_pub) is True
+
+
+def test_explicit_profile_does_not_cross_profile_downgrade():
+    qg = QubitGuard(profile="auto")
+    alice = qg.generate_identity(owner="alice")
+    bob_balanced = QubitGuard(profile="balanced").generate_identity(owner="bob-balanced")
+
+    with pytest.raises(ValueError, match="requested profile 'paranoid'"):
+        qg.encrypt(
+            b"must stay paranoid",
+            recipient_public=bob_balanced.public_bundle,
+            sender_identity=alice,
+            profile="paranoid",
+        )
+
+
+def test_signature_operations_do_not_require_unrelated_kem_support():
+    sig_priv, sig_pub = generate_sig_keypair("ML-DSA-65")
+    ed_priv, ed_pub = generate_sig_keypair("Ed25519")
+    reg = CipherSuiteRegistry(enabled_kems=set(), enabled_sigs={"ML-DSA-65"})
+    assert reg.is_suite_supported(SUITE_BALANCED) is False
+    assert reg.is_signature_suite_supported(SUITE_BALANCED) is True
+
+    qg = QubitGuard(profile="balanced", registry=reg)
+    sender_pub = PublicKeyBundle(
+        profile="balanced",
+        default_suite_id=SUITE_BALANCED.suite_id,
+        supported_suites=[SUITE_BALANCED.suite_id],
+        kem_public_keys={},
+        sig_public_keys={"Ed25519": ed_pub, "ML-DSA-65": sig_pub},
+        owner="alice",
+    )
+    sender = Identity(
+        public_bundle=sender_pub,
+        kem_private_keys={},
+        sig_private_keys={"Ed25519": ed_priv, "ML-DSA-65": sig_priv},
+    )
+
+    msg = b"signature-only path"
+    signature = qg.sign(msg, sender_identity=sender, profile="balanced")
+    assert qg.verify(msg, signature, sender_pub) is True
+
 
 def test_registry_respects_allowed_suites_argument():
     restricted_reg = CipherSuiteRegistry(suites=(SUITE_HIGH,))
@@ -686,3 +751,95 @@ def test_cli_legacy_genkeys_succeeds_without_v2_and_export_keys_respects_v2(tmp_
     assert res_v1.exit_code == 0, res_v1.output
     v1_data = json.loads(out_v1.read_text(encoding="utf-8"))
     assert "public_key" in v1_data and "signing_public_key" in v1_data
+
+
+def test_cli_genkeys_skips_legacy_when_v1_unavailable_and_fails_if_none(tmp_path, monkeypatch):
+    from QubitGuard import cli as cli_module
+
+    runner = CliRunner()
+    monkeypatch.setattr(cli_module.OQS, "get_enabled_kem_mechanisms", lambda: ["ML-KEM-768"])
+    monkeypatch.setattr(cli_module.OQS, "get_enabled_sig_mechanisms", lambda: ["ML-DSA-65"])
+
+    class FakeIdentity:
+        class FakePublic:
+            kem_public_keys = {"X25519": b"k", "ML-KEM-768": b"k2"}
+            sig_public_keys = {"Ed25519": b"s", "ML-DSA-65": b"s2"}
+
+        public_bundle = FakePublic()
+
+        def save_public(self, path):
+            Path(path).write_text("{}", encoding="utf-8")
+            return Path(path)
+
+        def save_private(self, path, passphrase=None):
+            Path(path).write_text("{}", encoding="utf-8")
+            return Path(path)
+
+    class FakeQubitGuard:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def generate_identity(self, owner, profile):
+            return FakeIdentity()
+
+    monkeypatch.setattr(cli_module, "QubitGuard", FakeQubitGuard)
+    out_dir = tmp_path / "no_v1"
+    ok = runner.invoke(cli, ["genkeys", "-o", str(out_dir)])
+    assert ok.exit_code == 0, ok.output
+    assert (out_dir / "public.qgk").exists()
+    assert (out_dir / "private.qgk").exists()
+    assert not (out_dir / "kyber_public_key.bin").exists()
+    assert "Skipped optional legacy v1 keys" in ok.output
+
+    class FailingQubitGuard:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("v2 unavailable")
+
+    monkeypatch.setattr(cli_module, "QubitGuard", FailingQubitGuard)
+    fail = runner.invoke(cli, ["genkeys", "-o", str(tmp_path / "none_supported")])
+    assert fail.exit_code != 0
+    assert "Unable to generate keys" in fail.output
+
+
+def test_cli_rejects_v2_only_options_with_legacy_keys(tmp_path):
+    runner = CliRunner()
+    cm = CryptoManager()
+    rec_priv, rec_pub = cm.generate_key_exchange_pair()
+    sig_priv, sig_pub = cm.generate_signing_pair()
+
+    recipient_pub_path = tmp_path / "recipient_pub.bin"
+    signer_priv_path = tmp_path / "signer_priv.bin"
+    signer_pub_path = tmp_path / "dilithium_public_key.bin"
+    recipient_pub_path.write_bytes(rec_pub)
+    signer_priv_path.write_bytes(sig_priv)
+    signer_pub_path.write_bytes(sig_pub)
+
+    enc = runner.invoke(
+        cli,
+        [
+            "encrypt",
+            "legacy message",
+            "-k",
+            str(recipient_pub_path),
+            "-s",
+            str(signer_priv_path),
+            "--profile",
+            "paranoid",
+        ],
+    )
+    assert enc.exit_code != 0
+    assert "--profile/--archive" in enc.output
+
+    sign_res = runner.invoke(
+        cli,
+        [
+            "sign",
+            "legacy sign",
+            "-s",
+            str(signer_priv_path),
+            "--profile",
+            "paranoid",
+        ],
+    )
+    assert sign_res.exit_code != 0
+    assert "--profile/--passphrase" in sign_res.output

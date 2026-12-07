@@ -187,6 +187,15 @@ class CipherSuiteRegistry:
         sigs_ok = all(s in self._enabled_sigs for s in suite.pq_signatures)
         return kems_ok and sigs_ok
 
+    def is_signature_suite_supported(self, suite: CipherSuite) -> bool:
+        """Return True iff *suite* signatures are registered, PQ-safe, and locally enabled."""
+        registered = self._suites_by_id.get(suite.suite_id)
+        if registered is None or registered != suite:
+            return False
+        if not suite.pq_signatures:
+            return False
+        return all(s in self._enabled_sigs for s in suite.pq_signatures)
+
     def get_by_id(self, suite_id: int) -> CipherSuite:
         """Lookup a cipher suite by its numeric wire identifier."""
         suite = self._suites_by_id.get(suite_id)
@@ -242,6 +251,47 @@ class CipherSuiteRegistry:
             f"(refusing to downgrade security level or drop post-quantum protection)"
         )
 
+    def resolve_signature_profile(
+        self,
+        profile: str = "high",
+        payload_size: Optional[int] = None,
+        archive: bool = False,
+    ) -> CipherSuite:
+        """Resolve profile using signature-only availability checks."""
+        normalized = (profile or "high").strip().lower()
+        if normalized not in VALID_PROFILES:
+            raise ValueError(
+                f"Unknown profile '{profile}'. Valid profiles: {', '.join(VALID_PROFILES)}"
+            )
+
+        if normalized == "auto":
+            if archive:
+                target = "paranoid-archive"
+            elif payload_size is not None and payload_size > AUTO_PARANOID_PAYLOAD_THRESHOLD:
+                target = "paranoid"
+            else:
+                target = "high"
+            candidates = PROFILE_CANDIDATES[target]
+            fallback_order = list(candidates)
+            for extra in ("paranoid", "high", "balanced"):
+                if extra != target:
+                    fallback_order.extend(PROFILE_CANDIDATES[extra])
+            for suite in fallback_order:
+                if self.is_signature_suite_supported(suite):
+                    return suite
+            raise RuntimeError(
+                "No post-quantum hybrid signature suite is supported by the installed liboqs"
+            )
+
+        for suite in PROFILE_CANDIDATES[normalized]:
+            if self.is_signature_suite_supported(suite):
+                return suite
+
+        raise RuntimeError(
+            f"Profile '{normalized}' is not supported by the installed liboqs "
+            f"for detached signatures"
+        )
+
     def suites_for_identity(self, profile: str = "high") -> Tuple[CipherSuite, ...]:
         """Return the concrete suite(s) an identity generated with *profile* should carry.
 
@@ -294,17 +344,22 @@ class CipherSuiteRegistry:
                 and set(suite.signatures).issubset(sender_sigs)
             )
 
-        # First try the preferred profile resolution directly.
-        try:
-            preferred = self.resolve_profile(
-                preferred_profile, payload_size=payload_size, archive=archive
+        normalized = (preferred_profile or "high").strip().lower()
+        if normalized not in VALID_PROFILES:
+            raise ValueError(
+                f"Unknown profile '{preferred_profile}'. Valid profiles: {', '.join(VALID_PROFILES)}"
             )
-            if is_usable(preferred):
-                return preferred
-        except RuntimeError:
-            pass
 
-        # Otherwise transparently negotiate the strongest mutually compatible suite.
+        if normalized != "auto":
+            for suite in PROFILE_CANDIDATES[normalized]:
+                if is_usable(suite):
+                    return suite
+            raise ValueError(
+                f"No mutually compatible cipher suite found for requested profile "
+                f"'{normalized}'"
+            )
+
+        # For auto profile, transparently negotiate the strongest mutually compatible suite.
         preference_order = (
             ("paranoid-archive", "paranoid", "high", "balanced")
             if archive or (payload_size is not None and payload_size > AUTO_PARANOID_PAYLOAD_THRESHOLD)

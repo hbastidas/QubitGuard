@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 
 import click
+import oqs as OQS
 
 from .crypto_manager import CryptoManager
 from .hybrid import (
@@ -111,20 +112,30 @@ def genkeys(output_dir, profile, passphrase, owner):
     # existing scripts and v1 workflows remain 100% compatible even if v2
     # algorithms are not enabled in the local liboqs build.
     generated_legacy = False
+    legacy_skip_reason = None
     if not explicit_v2:
-        crypto_manager = CryptoManager()
-        secret_key, public_key = crypto_manager.generate_key_exchange_pair()
-        signing_private_key, signing_public_key = crypto_manager.generate_signing_pair()
-        key_files = {
-            output_dir / 'kyber_private_key.bin': secret_key,
-            output_dir / 'kyber_public_key.bin': public_key,
-            output_dir / 'dilithium_private_key.bin': signing_private_key,
-            output_dir / 'dilithium_public_key.bin': signing_public_key,
-        }
-        for filepath, key_data in key_files.items():
-            with open(filepath, 'wb') as f:
-                f.write(key_data)
-        generated_legacy = True
+        enabled_kems = set(OQS.get_enabled_kem_mechanisms())
+        enabled_sigs = set(OQS.get_enabled_sig_mechanisms())
+        legacy_available = "Kyber512" in enabled_kems and "Dilithium3" in enabled_sigs
+        if legacy_available:
+            crypto_manager = CryptoManager()
+            secret_key, public_key = crypto_manager.generate_key_exchange_pair()
+            signing_private_key, signing_public_key = crypto_manager.generate_signing_pair()
+            key_files = {
+                output_dir / 'kyber_private_key.bin': secret_key,
+                output_dir / 'kyber_public_key.bin': public_key,
+                output_dir / 'dilithium_private_key.bin': signing_private_key,
+                output_dir / 'dilithium_public_key.bin': signing_public_key,
+            }
+            for filepath, key_data in key_files.items():
+                with open(filepath, 'wb') as f:
+                    f.write(key_data)
+            generated_legacy = True
+        else:
+            legacy_skip_reason = (
+                "legacy v1 algorithms are unavailable in this liboqs build "
+                "(requires Kyber512 and Dilithium3)"
+            )
     elif pub_bundle_path is not None:
         # Ensure a newly generated explicit v2 bundle is strictly newer than any
         # stale legacy .bin files left in the same directory.
@@ -157,6 +168,14 @@ def genkeys(output_dir, profile, passphrase, owner):
         click.echo(f"   📄 Kyber public key saved to: {output_dir}/kyber_public_key.bin")
         click.echo(f"   📄 Dilithium private key saved to: {output_dir}/dilithium_private_key.bin")
         click.echo(f"   📄 Dilithium public key saved to: {output_dir}/dilithium_public_key.bin")
+    elif legacy_skip_reason is not None:
+        if identity is not None:
+            click.echo(f"   ⚠️  Skipped optional legacy v1 keys: {legacy_skip_reason}")
+        else:
+            raise click.ClickException(
+                f"Unable to generate keys: {legacy_skip_reason}. "
+                f"{v2_skip_reason or 'v2 profiles are also unavailable.'}"
+            )
 
 
 @cli.command()
@@ -223,6 +242,10 @@ def encrypt(message, public_key, signing_key, output, profile, archive, passphra
         return
 
     # Legacy v1 path
+    if profile is not None or archive:
+        raise click.ClickException(
+            "Legacy v1 encryption does not support --profile/--archive; use v2 .qgk key bundles"
+        )
     crypto_manager = CryptoManager()
     with open(public_key, 'rb') as f:
         recipient_public_key = f.read()
@@ -341,6 +364,10 @@ def sign(message, signing_key, output, profile, passphrase):
             raise click.ClickException(f"Error signing: {exc}")
         return
 
+    if profile is not None or passphrase is not None:
+        raise click.ClickException(
+            "Legacy v1 signing does not support --profile/--passphrase; use a v2 .qgk key bundle"
+        )
     crypto_manager = CryptoManager()
     with open(signing_key, 'rb') as f:
         crypto_manager.signing_private_key = f.read()
