@@ -6,7 +6,7 @@ lattices / code-based / hash-based signatures) and dynamically resolves them
 against the mechanisms enabled in the local ``liboqs`` installation.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable, Optional, Sequence, Set, Tuple
 import oqs as OQS
 
@@ -86,7 +86,7 @@ SUITE_PARANOID = CipherSuite(
     security_level=5,
     description=(
         "Multi-family defense-in-depth: ECC + structured lattice + unstructured lattice "
-        "KEM and hash-based SLH-DSA signature"
+        "KEM and hash-based SPHINCS+ signature"
     ),
 )
 
@@ -138,6 +138,23 @@ SUITE_PARANOID_FALLBACK = CipherSuite(
     ),
 )
 
+# SLH-DSA variants have distinct wire IDs from their SPHINCS+ counterparts.
+SUITE_PARANOID_SLH_DSA = replace(
+    SUITE_PARANOID, suite_id=0x0123, name="paranoid-slh-dsa-v2",
+    signatures=("Ed25519", "SLH_DSA_PURE_SHA2_256F"),
+    description=SUITE_PARANOID.description.replace("SPHINCS+", "SLH-DSA"),
+)
+SUITE_PARANOID_ARCHIVE_SLH_DSA = replace(
+    SUITE_PARANOID_ARCHIVE, suite_id=0x0124, name="paranoid-archive-slh-dsa-v2",
+    signatures=("Ed25519", "SLH_DSA_PURE_SHAKE_256S"),
+    description=SUITE_PARANOID_ARCHIVE.description.replace("SPHINCS+", "SLH-DSA"),
+)
+SUITE_PARANOID_FALLBACK_SLH_DSA = replace(
+    SUITE_PARANOID_FALLBACK, suite_id=0x0133, name="paranoid-aes-slh-dsa-v2",
+    signatures=("Ed25519", "SLH_DSA_PURE_SHAKE_256F"),
+    description=SUITE_PARANOID_FALLBACK.description.replace("SPHINCS+", "SLH-DSA"),
+)
+
 ALL_SUITES: Tuple[CipherSuite, ...] = (
     SUITE_BALANCED,
     SUITE_HIGH,
@@ -146,13 +163,24 @@ ALL_SUITES: Tuple[CipherSuite, ...] = (
     SUITE_BALANCED_FALLBACK,
     SUITE_HIGH_FALLBACK,
     SUITE_PARANOID_FALLBACK,
+    SUITE_PARANOID_SLH_DSA,
+    SUITE_PARANOID_ARCHIVE_SLH_DSA,
+    SUITE_PARANOID_FALLBACK_SLH_DSA,
 )
 
 PROFILE_CANDIDATES = {
     "balanced": (SUITE_BALANCED, SUITE_BALANCED_FALLBACK),
     "high": (SUITE_HIGH, SUITE_HIGH_FALLBACK),
-    "paranoid": (SUITE_PARANOID, SUITE_PARANOID_FALLBACK, SUITE_PARANOID_ARCHIVE),
-    "paranoid-archive": (SUITE_PARANOID_ARCHIVE, SUITE_PARANOID, SUITE_PARANOID_FALLBACK),
+    "paranoid": (
+        SUITE_PARANOID, SUITE_PARANOID_SLH_DSA,
+        SUITE_PARANOID_FALLBACK, SUITE_PARANOID_FALLBACK_SLH_DSA,
+        SUITE_PARANOID_ARCHIVE, SUITE_PARANOID_ARCHIVE_SLH_DSA,
+    ),
+    "paranoid-archive": (
+        SUITE_PARANOID_ARCHIVE, SUITE_PARANOID_ARCHIVE_SLH_DSA,
+        SUITE_PARANOID, SUITE_PARANOID_SLH_DSA,
+        SUITE_PARANOID_FALLBACK, SUITE_PARANOID_FALLBACK_SLH_DSA,
+    ),
 }
 
 VALID_PROFILES = ("balanced", "high", "paranoid", "paranoid-archive", "auto")
@@ -256,8 +284,11 @@ class CipherSuiteRegistry:
         profile: str = "high",
         payload_size: Optional[int] = None,
         archive: bool = False,
+        *,
+        allowed_suite_ids: Optional[Iterable[int]] = None,
+        sender_sig_algs: Optional[Iterable[str]] = None,
     ) -> CipherSuite:
-        """Resolve profile using signature-only availability checks."""
+        """Resolve profile using local signature support and optional sender constraints."""
         normalized = (profile or "high").strip().lower()
         if normalized not in VALID_PROFILES:
             raise ValueError(
@@ -276,21 +307,30 @@ class CipherSuiteRegistry:
             for extra in ("paranoid", "high", "balanced"):
                 if extra != target:
                     fallback_order.extend(PROFILE_CANDIDATES[extra])
-            for suite in fallback_order:
-                if self.is_signature_suite_supported(suite):
-                    return suite
+        else:
+            fallback_order = PROFILE_CANDIDATES[normalized]
+
+        supported = [suite for suite in fallback_order if self.is_signature_suite_supported(suite)]
+        if not supported:
+            if normalized == "auto":
+                raise RuntimeError(
+                    "No post-quantum hybrid signature suite is supported by the installed liboqs"
+                )
             raise RuntimeError(
-                "No post-quantum hybrid signature suite is supported by the installed liboqs"
+                f"Profile '{normalized}' is not supported by the installed liboqs "
+                f"for detached signatures"
             )
 
-        for suite in PROFILE_CANDIDATES[normalized]:
-            if self.is_signature_suite_supported(suite):
+        if allowed_suite_ids is not None:
+            allowed_ids = set(allowed_suite_ids)
+            supported = [suite for suite in supported if suite.suite_id in allowed_ids]
+            if not supported:
+                raise ValueError(f"No signing suite for profile '{normalized}' is permitted by sender key policy")
+        signing_keys = set(sender_sig_algs) if sender_sig_algs is not None else None
+        for suite in supported:
+            if signing_keys is None or signing_keys.issuperset(suite.signatures):
                 return suite
-
-        raise RuntimeError(
-            f"Profile '{normalized}' is not supported by the installed liboqs "
-            f"for detached signatures"
-        )
+        raise ValueError(f"Sender identity does not contain signing keys for profile '{normalized}'")
 
     def suites_for_identity(self, profile: str = "high") -> Tuple[CipherSuite, ...]:
         """Return the concrete suite(s) an identity generated with *profile* should carry.
@@ -313,6 +353,11 @@ class CipherSuiteRegistry:
             if not selected:
                 raise RuntimeError("No supported post-quantum suites available for 'auto' profile")
             return tuple(selected)
+        if normalized == "paranoid-archive":
+            for suite in PROFILE_CANDIDATES[normalized]:
+                if suite.profile == normalized and self.is_suite_supported(suite):
+                    return (suite,)
+            raise RuntimeError("Profile 'paranoid-archive' key generation requires a supported Classic McEliece suite")
         return (self.resolve_profile(normalized),)
 
     def select_compatible_suite(

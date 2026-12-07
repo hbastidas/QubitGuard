@@ -2,7 +2,7 @@
 
 Provides:
 - ``PublicKeyBundle`` & ``Identity``: single-file key bundles supporting optional
-  passphrase encryption (Argon2id + AES-256-GCM) for private keys.
+  passphrase encryption (Argon2id or scrypt, with AES-256-GCM) for private keys.
 - Self-describing ``v2`` packet format (``QGV2``) and detached signature format
   (``QGS2``) with full header AAD authentication and anti-downgrade multi-signing.
 - ``inspect_packet``: inspects v1 and v2 packets without requiring keys.
@@ -21,13 +21,14 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
 import oqs as OQS
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 try:
     from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
     _HAS_ARGON2 = True
 except ImportError:  # pragma: no cover - fallback for older cryptography
-    from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
     _HAS_ARGON2 = False
 
 from .combiners import (
@@ -69,6 +70,7 @@ _SCRYPT_R_MIN = 1
 _SCRYPT_R_MAX = 16
 _SCRYPT_P_MIN = 1
 _SCRYPT_P_MAX = 8
+_SCRYPT_MEMORY_MAX = 256 * 1024 * 1024
 
 
 def _b64e(data: bytes) -> str:
@@ -115,6 +117,11 @@ def _validate_kdf_params(kdf_name: str, params: dict) -> dict:
                 raise ValueError("Invalid scrypt r parameter")
             if not (_SCRYPT_P_MIN <= p <= _SCRYPT_P_MAX):
                 raise ValueError("Invalid scrypt p parameter")
+            # OpenSSL 3.0.16 allocates B (128*r*p) and V/XY (128*r*(n+2)).
+            # cryptography 44.0.0 passes usize::MAX/2 as maxmem; apply our
+            # tighter bundle limit before passing untrusted inputs to it.
+            if 128 * r * (p + n + 2) > _SCRYPT_MEMORY_MAX:
+                raise ValueError("scrypt working memory exceeds limit")
             return {"n": n, "r": r, "p": p}
     except (KeyError, TypeError, ValueError):
         raise ValueError(f"Invalid KDF parameters for {kdf_name}")
@@ -126,7 +133,7 @@ def _derive_keystore_key(passphrase: str, salt: bytes, kdf_name: str, params: di
     password_bytes = passphrase.encode("utf-8")
     if kdf_name == "argon2id":
         if not _HAS_ARGON2:
-            raise ValueError("Argon2id KDF is not available in this cryptography build")
+            raise UnsupportedAlgorithm("Argon2id KDF is not available in this cryptography build")
         kdf = Argon2id(
             salt=salt,
             length=32,
@@ -136,7 +143,6 @@ def _derive_keystore_key(passphrase: str, salt: bytes, kdf_name: str, params: di
         )
         return kdf.derive(password_bytes)
     if kdf_name == "scrypt":
-        from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
         kdf = Scrypt(
             salt=salt,
             length=32,
@@ -284,13 +290,14 @@ class Identity:
                 raise ValueError("Passphrase cannot be empty")
             salt = os.urandom(16)
             iv = os.urandom(IV_LEN)
-            if _HAS_ARGON2:
-                kdf_name = "argon2id"
-                kdf_params = {"iterations": 3, "lanes": 2, "memory_cost": 65536}
-            else:  # pragma: no cover
+            kdf_name = "argon2id"
+            kdf_params = {"iterations": 3, "lanes": 2, "memory_cost": 65536}
+            try:
+                key = _derive_keystore_key(passphrase, salt, kdf_name, kdf_params)
+            except UnsupportedAlgorithm:
                 kdf_name = "scrypt"
                 kdf_params = {"n": 2**15, "r": 8, "p": 1}
-            key = _derive_keystore_key(passphrase, salt, kdf_name, kdf_params)
+                key = _derive_keystore_key(passphrase, salt, kdf_name, kdf_params)
             plaintext = json.dumps(payload).encode("utf-8")
             ciphertext = AESGCM(key).encrypt(iv, plaintext, KEYSTORE_AAD)
             return {
@@ -372,6 +379,8 @@ class Identity:
                 )
                 plaintext = AESGCM(key).decrypt(iv, ciphertext, KEYSTORE_AAD)
                 payload = json.loads(plaintext.decode("utf-8"))
+            except UnsupportedAlgorithm as exc:
+                raise ValueError(f"Private key bundle KDF '{data['kdf']}' is not supported by this backend") from exc
             except Exception as exc:
                 raise ValueError(
                     "Failed to decrypt private key bundle (invalid passphrase or corrupted file)"
@@ -540,7 +549,7 @@ def inspect_packet(
                         "name": "legacy-v1",
                         "profile": "legacy",
                         "kems": ["Kyber512"],
-                        "signatures": ["Dilithium3"],
+                        "signatures": [],  # The v1 packet does not encode the algorithm.
                         "aead": "AES-256-GCM",
                         "kdf": "HKDF-SHA256",
                         "security_level": 1,
@@ -795,18 +804,11 @@ class QubitGuard:
         allowed_sender_suites = set(sender_identity.public_bundle.supported_suites)
         normalized_profile = profile.strip().lower() if profile is not None else None
         if normalized_profile is not None and normalized_profile != "auto":
-            candidate = self.registry.resolve_signature_profile(normalized_profile)
-            if candidate.suite_id not in allowed_sender_suites:
-                raise ValueError(
-                    f"Cipher suite '{candidate.name}' (0x{candidate.suite_id:04x}) "
-                    f"is not permitted by sender key policy"
-                )
-            if set(candidate.signatures).issubset(sender_identity.sig_private_keys.keys()):
-                suite = candidate
-            else:
-                raise ValueError(
-                    f"Sender identity does not contain signing keys for profile '{profile}'"
-                )
+            suite = self.registry.resolve_signature_profile(
+                normalized_profile,
+                allowed_suite_ids=allowed_sender_suites,
+                sender_sig_algs=sender_identity.sig_private_keys,
+            )
         else:
             # Prefer default suite of the identity if permitted and supported;
             # otherwise match the first permitted suite with available keys.

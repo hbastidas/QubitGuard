@@ -11,7 +11,7 @@ Instead of forcing users to pick individual algorithms or manage separate keys m
   - **Strict Multi-Signatures**: signs with every signature scheme in the suite and requires *all* signatures to verify.
   - **Self-Describing Anti-Downgrade Packets (`QGV2` / `QGS2`)**: authenticates the full header (`version`, `suite_id`, `salt`, `iv`, KEM ciphertexts) via `AES-256-GCM` AAD and covers it with digital signatures.
 - **High-Level Security Profiles**: choose `balanced`, `high`, `paranoid`, `paranoid-archive`, or `auto` — decryption and verification auto-detect the suite from the packet header with zero extra flags.
-- **Unified Encrypted Key Bundles (`.qgk`)**: single public/private bundle files per identity, with optional private-key encryption via **Argon2id + AES-256-GCM** (`0600` file permissions).
+- **Unified Encrypted Key Bundles (`.qgk`)**: single public/private bundle files per identity, with optional private-key encryption via **AES-256-GCM** with **Argon2id** (or **scrypt** if Argon2id is unavailable) (`0600` file permissions).
 - **Packet Inspection (`inspect`)**: inspect packet version, profile, algorithms, and size breakdown without decrypting.
 - **Legacy `v1` Compatibility**: continues supporting `CryptoManager`, `KeyManager`, `AuditLog`, and legacy `.bin` key/packet formats.
 
@@ -28,6 +28,8 @@ Run `qubitguard profiles` to see the exact algorithms resolved on your local `li
 | `auto` | Multi-suite bundle | Multi-suite bundle | `AES-256-GCM` | Selects `high` for small payloads (`<= 64 KiB`), `paranoid` for large/archival payloads, and automatically negotiates the strongest mutually allowed suite |
 
 > **No silent downgrade**: if the local `liboqs` build lacks an algorithm for a profile, QubitGuard only falls back within the same post-quantum security guarantee and never downgrades silently to classical-only cryptography. Recipient key bundles also enforce their declared `supported_suites` policy on decryption.
+
+Paranoid suites also have SLH-DSA variants for builds that enable them. Explicit `paranoid-archive` key generation requires a supported suite with Classic McEliece.
 
 ## Installation
 
@@ -55,7 +57,7 @@ qubitguard profiles
 ### 2. Generate Unified Key Bundles (with Optional Passphrase Encryption)
 
 ```bash
-# Alice generates an adaptive multi-suite identity protected with Argon2id
+# Alice generates an adaptive multi-suite identity protected with a passphrase
 qubitguard genkeys --profile auto --passphrase "alice-secret" -o alice_keys
 
 # Bob generates a paranoid multi-family identity
@@ -176,7 +178,7 @@ python -m pytest tests/ -v
 
 ## Security Notes
 
-- Always protect private key bundles on disk with `--passphrase` / `passphrase=...` (Argon2id + AES-256-GCM) or a Hardware Security Module (HSM).
+- Always protect private key bundles on disk with `--passphrase` / `passphrase=...` (AES-256-GCM with Argon2id or scrypt) or a Hardware Security Module (HSM).
 - Rotate identity keys periodically and protect audit log databases with backups and access controls.
 - Keep `liboqs`, `liboqs-python`, and `cryptography` up to date for side-channel and implementation fixes.
 

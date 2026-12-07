@@ -4,7 +4,7 @@ CLI commands for QubitGuard operations.
 Provides a transparent command-line interface supporting:
 - Unified multi-algorithm v2 key bundles (`.qgk`) with security profiles
   (`balanced`, `high`, `paranoid`, `paranoid-archive`, `auto`) and optional
-  passphrase encryption (Argon2id + AES-256-GCM).
+  passphrase encryption (Argon2id or scrypt, with AES-256-GCM).
 - Automatic cipher-suite detection on decrypt and verify.
 - Packet/signature inspection without decrypting (`inspect`).
 - Full backwards compatibility with legacy v1 `.bin` key files and packets.
@@ -15,6 +15,7 @@ import datetime
 import json
 import os
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import click
@@ -40,74 +41,94 @@ def cli():
     pass
 
 
+@contextmanager
+def _keypair_lock(output_dir: Path):
+    # Keep the lock file in place so all writers lock the same inode. Closing
+    # the handle releases the OS lock, including when the process exits.
+    with (output_dir / ".qubitguard-genkeys.lock").open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+
+
 def _stage_and_save_v2_keypair(identity, output_dir: Path, passphrase=None):
-    """Stage both v2 bundles before replacing existing files, preserving prior pair on failure."""
-    pub_target = output_dir / 'public.qgk'
-    priv_target = output_dir / 'private.qgk'
-
-    pub_fd, pub_tmp_str = tempfile.mkstemp(
-        dir=str(output_dir), prefix='.public.qgk.', suffix='.tmp'
-    )
-    os.close(pub_fd)
-    priv_fd, priv_tmp_str = tempfile.mkstemp(
-        dir=str(output_dir), prefix='.private.qgk.', suffix='.tmp'
-    )
-    if hasattr(os, 'fchmod'):
-        try:
-            os.fchmod(priv_fd, 0o600)
-        except OSError:
-            pass
-    os.close(priv_fd)
-
-    pub_tmp = Path(pub_tmp_str)
-    priv_tmp = Path(priv_tmp_str)
-    priv_backup = None
-    priv_replaced = False
+    """Stage both bundles and serialize replacement and recovery across writers."""
+    pub_target = output_dir / "public.qgk"
+    priv_target = output_dir / "private.qgk"
+    staged = []
 
     try:
+        for target in (pub_target, priv_target):
+            fd, name = tempfile.mkstemp(
+                dir=str(output_dir), prefix=f".{target.name}.", suffix=".tmp"
+            )
+            staged.append(Path(name))
+            os.close(fd)
+        pub_tmp, priv_tmp = staged
         identity.save_private(priv_tmp, passphrase=passphrase)
         identity.save_public(pub_tmp)
 
-        if priv_target.exists():
-            bak_fd, bak_str = tempfile.mkstemp(
-                dir=str(output_dir), prefix='.private.qgk.', suffix='.bak'
-            )
-            if hasattr(os, 'fchmod'):
-                try:
-                    os.fchmod(bak_fd, 0o600)
-                except OSError:
-                    pass
-            with os.fdopen(bak_fd, 'wb') as bak_f:
-                bak_f.write(priv_target.read_bytes())
-                bak_f.flush()
-                os.fsync(bak_f.fileno())
-            priv_backup = Path(bak_str)
+        with _keypair_lock(output_dir):
+            priv_backup = None
+            keep_backup = False
+            try:
+                if priv_target.exists():
+                    fd, name = tempfile.mkstemp(
+                        dir=str(output_dir), prefix=".private.qgk.", suffix=".bak"
+                    )
+                    priv_backup = Path(name)
+                    with os.fdopen(fd, "wb") as backup:
+                        backup.write(priv_target.read_bytes())
+                        backup.flush()
+                        os.fsync(backup.fileno())
 
-        os.replace(priv_tmp, priv_target)
-        priv_replaced = True
-        os.replace(pub_tmp, pub_target)
+                keep_backup = True
+                os.replace(priv_tmp, priv_target)
+                os.replace(pub_tmp, pub_target)
+                keep_backup = False
+            except (OSError, KeyboardInterrupt):
+                # An interrupt can arrive after replace succeeded but before
+                # Python executes its next statement. The sources record which
+                # renames actually happened while we still hold the lock.
+                if pub_tmp.exists() and not priv_tmp.exists():
+                    try:
+                        if priv_backup is None:
+                            priv_target.unlink()
+                        else:
+                            os.replace(priv_backup, priv_target)
+                    except (OSError, KeyboardInterrupt) as exc:
+                        if priv_backup is not None and priv_backup.exists():
+                            recovery = f"Previous private key retained at {priv_backup}"
+                        elif priv_backup is not None:
+                            recovery = f"Check the restored private key at {priv_target}"
+                        else:
+                            recovery = f"Check for the unpaired private key at {priv_target}"
+                        raise click.ClickException(
+                            f"Key pair recovery was interrupted or failed. {recovery}"
+                        ) from exc
+                keep_backup = False
+                raise
+            finally:
+                if priv_backup is not None and not keep_backup:
+                    _remove_staged_file(priv_backup)
         return pub_target, priv_target
-    except Exception:
-        if priv_replaced:
-            if priv_backup is not None and priv_backup.exists():
-                try:
-                    os.replace(priv_backup, priv_target)
-                    priv_backup = None
-                except OSError:
-                    pass
-            else:
-                try:
-                    priv_target.unlink()
-                except OSError:
-                    pass
-        raise
     finally:
-        for leftover in (pub_tmp, priv_tmp, priv_backup):
-            if leftover is not None:
-                try:
-                    leftover.unlink()
-                except OSError:
-                    pass
+        for path in staged:
+            _remove_staged_file(path)
+
+
+def _remove_staged_file(path: Path):
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 @cli.command()
@@ -146,7 +167,7 @@ def profiles():
 @click.option(
     '--passphrase',
     default=None,
-    help='Optional passphrase to encrypt the private key bundle with Argon2id + AES-256-GCM',
+    help='Optional passphrase to encrypt the private key bundle with AES-256-GCM (Argon2id or scrypt)',
 )
 @click.option(
     '--owner',
@@ -231,7 +252,7 @@ def genkeys(output_dir, profile, passphrase, owner):
         click.echo(f"   🔑 KEM algorithms: {', '.join(identity.public_bundle.kem_public_keys.keys())}")
         click.echo(f"   ✍️  Signature algorithms: {', '.join(identity.public_bundle.sig_public_keys.keys())}")
         click.echo(f"   📄 Unified public bundle:  {pub_bundle_path}")
-        enc_label = " (encrypted with Argon2id)" if passphrase else ""
+        enc_label = " (encrypted)" if passphrase else ""
         click.echo(f"   📄 Unified private bundle: {priv_bundle_path}{enc_label}")
     elif v2_skip_reason is not None:
         click.echo(f"   ⚠️  Skipped optional v2 hybrid bundle: {v2_skip_reason}")
@@ -534,7 +555,7 @@ def inspect(packet_file, as_json, packet_type):
     click.echo(f"   🛡️  Profile / Suite: {suite['profile']} / {suite['name']} ({suite['suite_id']})")
     if suite['kems']:
         click.echo(f"   🔑 KEMs:       {' + '.join(suite['kems'])}")
-    click.echo(f"   ✍️  Signatures: {' + '.join(suite['signatures'])}")
+    click.echo(f"   ✍️  Signatures: {' + '.join(suite['signatures']) or 'unspecified'}")
     click.echo(f"   🔒 Symmetric:  {suite['aead']} / {suite['kdf']}")
     click.echo(f"   📏 Total size: {info['total_size']} bytes")
     if 'ciphertext_size' in info:

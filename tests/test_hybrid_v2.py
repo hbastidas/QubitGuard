@@ -7,8 +7,11 @@ import json
 import os
 import stat
 import struct
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from threading import Event
 from pathlib import Path
 
+import oqs
 import pytest
 from click.testing import CliRunner
 
@@ -25,8 +28,25 @@ from QubitGuard import (
 )
 from QubitGuard.cli import cli
 from QubitGuard.combiners import combine_kem_secrets, decode_multi_signature, encode_multi_signature
-from QubitGuard.suites import AUTO_PARANOID_PAYLOAD_THRESHOLD, SUITE_HIGH_FALLBACK
+from QubitGuard.suites import (
+    AUTO_PARANOID_PAYLOAD_THRESHOLD,
+    SUITE_HIGH_FALLBACK,
+    SUITE_PARANOID_ARCHIVE,
+    SUITE_PARANOID_ARCHIVE_SLH_DSA,
+    SUITE_PARANOID_FALLBACK,
+    SUITE_PARANOID_FALLBACK_SLH_DSA,
+    SUITE_PARANOID_SLH_DSA,
+)
 from QubitGuard.combiners import generate_sig_keypair
+
+
+@pytest.fixture
+def legacy_mechanisms():
+    if not (
+        "Dilithium3" in oqs.get_enabled_sig_mechanisms()
+        and "Kyber512" in oqs.get_enabled_kem_mechanisms()
+    ):
+        pytest.skip("Requires liboqs with Dilithium3 and Kyber512")
 
 
 def _flip_byte(data: bytes, index: int) -> bytes:
@@ -69,7 +89,9 @@ def test_paranoid_archive_code_based_and_hash_based():
 
     meta = inspect_packet(packet)
     assert "Classic-McEliece-6960119f" in meta["suite"]["kems"]
-    assert "SPHINCS+-SHAKE-256s-simple" in meta["suite"]["signatures"]
+    assert meta["suite"]["signatures"][1] in {
+        "SPHINCS+-SHAKE-256s-simple", "SLH_DSA_PURE_SHAKE_256S",
+    }
     assert qg.decrypt(packet, recipient_identity=bob, sender_public=alice.public_bundle) == payload
 
 
@@ -87,9 +109,30 @@ def test_auto_profile_adapts_to_payload_size():
     large_msg = os.urandom(AUTO_PARANOID_PAYLOAD_THRESHOLD + 1024)
     large_packet = qg.encrypt(large_msg, recipient_public=bob.public_bundle, sender_identity=alice)
     large_meta = qg.inspect(large_packet)
-    assert large_meta["suite"]["profile"] == "paranoid"
-    assert "FrodoKEM-1344-SHAKE" in large_meta["suite"]["kems"]
+    for primary in (SUITE_PARANOID, SUITE_PARANOID_SLH_DSA):
+        if qg.registry.is_suite_supported(primary):
+            assert large_meta["suite"]["suite_id_int"] == primary.suite_id
+            break
     assert qg.decrypt(large_packet, recipient_identity=bob, sender_public=alice.public_bundle) == large_msg
+
+
+@pytest.mark.parametrize("fallback", [SUITE_PARANOID_FALLBACK, SUITE_PARANOID_FALLBACK_SLH_DSA])
+def test_auto_large_payload_uses_frodo_aes_fallback(fallback):
+    enabled_kems = set(oqs.get_enabled_kem_mechanisms()) - {"FrodoKEM-1344-SHAKE"}
+    registry = CipherSuiteRegistry(
+        enabled_kems=enabled_kems,
+        suites=(SUITE_HIGH, SUITE_PARANOID, SUITE_PARANOID_SLH_DSA,
+                SUITE_PARANOID_ARCHIVE, SUITE_PARANOID_ARCHIVE_SLH_DSA, fallback),
+    )
+    if not registry.is_suite_supported(fallback):
+        pytest.skip(f"Requires liboqs support for {fallback.name}")
+    qg = QubitGuard(profile="auto", registry=registry)
+    alice = qg.generate_identity(owner="alice")
+    bob = qg.generate_identity(owner="bob")
+    payload = b"x" * (AUTO_PARANOID_PAYLOAD_THRESHOLD + 1)
+    packet = qg.encrypt(payload, bob.public_bundle, alice)
+    assert qg.inspect(packet)["suite"]["suite_id_int"] == fallback.suite_id
+    assert qg.decrypt(packet, bob, alice.public_bundle) == payload
 
 
 def test_transparent_cross_profile_negotiation():
@@ -349,6 +392,9 @@ def test_key_bundle_rejects_empty_passphrase_and_excessive_kdf_params(tmp_path):
         _validate_kdf_params("scrypt", {"n": 2**25, "r": 8, "p": 1})
     with pytest.raises(ValueError):
         _validate_kdf_params("scrypt", {"n": 2**15, "r": 8, "p": True})
+    # The ROMix table alone fits at 256 MiB, but B and XY exceed the budget.
+    with pytest.raises(ValueError, match="Invalid KDF parameters for scrypt"):
+        _validate_kdf_params("scrypt", {"n": 2**17, "r": 16, "p": 1})
     assert _validate_kdf_params("scrypt", {"n": 2**15, "r": 8, "p": 1}) == {
         "n": 2**15,
         "r": 8,
@@ -360,7 +406,7 @@ def test_key_bundle_rejects_empty_passphrase_and_excessive_kdf_params(tmp_path):
 # 5. Backwards compatibility with legacy v1 packets
 # ---------------------------------------------------------------------------
 
-def test_v1_legacy_packet_inspection_and_compatibility():
+def test_v1_legacy_packet_inspection_and_compatibility(legacy_mechanisms):
     cm = CryptoManager()
     priv_kem, pub_kem = cm.generate_key_exchange_pair()
     priv_sig, pub_sig = cm.generate_signing_pair()
@@ -371,7 +417,7 @@ def test_v1_legacy_packet_inspection_and_compatibility():
     meta = inspect_packet(v1_packet)
     assert meta["version"] == 1
     assert meta["suite"]["kems"] == ["Kyber512"]
-    assert meta["suite"]["signatures"] == ["Dilithium3"]
+    assert meta["suite"]["signatures"] == []
 
     assert cm.decrypt_data(v1_packet, priv_kem, pub_sig) == b"hola desde v1"
 
@@ -431,7 +477,6 @@ def test_cli_v2_transparent_workflow_and_inspect(tmp_path):
             ],
         )
         assert res_enc.exit_code == 0, res_enc.output
-        assert "paranoid-v2" in res_enc.output
 
         # 5. Inspect packet without keys
         res_ins = runner.invoke(cli, ["inspect", enc_file, "--json-output"])
@@ -439,7 +484,7 @@ def test_cli_v2_transparent_workflow_and_inspect(tmp_path):
         inspected = json.loads(res_ins.output)
         assert inspected["version"] == 2
         assert inspected["suite"]["profile"] == "paranoid"
-        assert "FrodoKEM-1344-SHAKE" in inspected["suite"]["kems"]
+        assert inspected["suite"]["suite_id_int"] == PublicKeyBundle.load(Path(bob_dir) / "public.qgk").default_suite_id
 
         # 6. Bob decrypts with wrong passphrase -> fails
         res_bad = runner.invoke(
@@ -589,7 +634,7 @@ def test_inspect_rejects_truncated_and_trailing_v2_packets_and_signatures():
         inspect_packet(valid_sig[:-5])
 
 
-def test_inspect_legacy_v1_detached_signature_and_no_misclassification(tmp_path):
+def test_inspect_legacy_v1_detached_signature(legacy_mechanisms):
     cm = CryptoManager()
     priv_sig, pub_sig = cm.generate_signing_pair()
     cm.signing_private_key = priv_sig
@@ -602,15 +647,17 @@ def test_inspect_legacy_v1_detached_signature_and_no_misclassification(tmp_path)
     assert meta["suite"]["signatures"] == ["Dilithium3"]
     assert meta["signature_block_size"] == len(v1_sig)
 
-    # A raw v1 signature starting with 0x01 must NOT be mislabeled as an encrypted v1 packet
-    fake_01_sig = b"\x01" + v1_sig[1:]
+
+def test_cli_inspect_legacy_signatures_requires_type_hint(tmp_path, monkeypatch):
+    monkeypatch.setattr(oqs, "get_enabled_sig_mechanisms", lambda: [])
+    fake_01_sig = b"\x01" + bytes(32)
     with pytest.raises(ValueError):
         inspect_packet(fake_01_sig, packet_type="auto")
     assert inspect_packet(fake_01_sig, packet_type="v1-signature")["packet_type"] == "signature"
 
     # CLI inspect --type v1-signature works end-to-end
     sig_path = tmp_path / "legacy.sig"
-    sig_path.write_bytes(v1_sig)
+    sig_path.write_bytes(fake_01_sig)
     runner = CliRunner()
     res = runner.invoke(cli, ["inspect", str(sig_path), "--type", "v1-signature", "--json-output"])
     assert res.exit_code == 0, res.output
@@ -631,10 +678,11 @@ def test_sender_suite_policy_enforced_on_decrypt_sign_and_verify():
     assert inspect_packet(detached)["suite"]["suite_id_int"] == SUITE_HIGH.suite_id
 
     # Restrict Alice's bundle policy to paranoid only while retaining her high keys
+    paranoid_suite = qg.registry.resolve_profile("paranoid")
     restricted_alice_pub = PublicKeyBundle(
         profile="paranoid",
         default_suite_id=SUITE_HIGH.suite_id,  # intentionally mismatched default
-        supported_suites=[SUITE_PARANOID.suite_id],
+        supported_suites=[paranoid_suite.suite_id],
         kem_public_keys=dict(alice.public_bundle.kem_public_keys),
         sig_public_keys=dict(alice.public_bundle.sig_public_keys),
         owner="alice",
@@ -656,12 +704,12 @@ def test_sender_suite_policy_enforced_on_decrypt_sign_and_verify():
 
     # Default signing MUST skip disallowed default_suite_id and pick allowed paranoid suite
     allowed_sig = qg.sign(b"policy test", restricted_alice)
-    assert inspect_packet(allowed_sig)["suite"]["suite_id_int"] == SUITE_PARANOID.suite_id
+    assert inspect_packet(allowed_sig)["suite"]["suite_id_int"] == paranoid_suite.suite_id
     assert qg.verify(b"policy test", allowed_sig, restricted_alice_pub) is True
 
     # profile=auto must use permitted sender suites instead of global profile resolution
     allowed_sig_auto = qg.sign(b"policy test", restricted_alice, profile="auto")
-    assert inspect_packet(allowed_sig_auto)["suite"]["suite_id_int"] == SUITE_PARANOID.suite_id
+    assert inspect_packet(allowed_sig_auto)["suite"]["suite_id_int"] == paranoid_suite.suite_id
     assert qg.verify(b"policy test", allowed_sig_auto, restricted_alice_pub) is True
 
 
@@ -721,9 +769,8 @@ def test_auto_identity_includes_archival_and_fallback_suites():
     alice = qg.generate_identity(owner="alice")
     bob = qg.generate_identity(owner="bob")
 
-    from QubitGuard.suites import SUITE_PARANOID_ARCHIVE
-
-    assert SUITE_PARANOID_ARCHIVE.suite_id in alice.public_bundle.supported_suites
+    archival = qg.registry.suites_for_identity("paranoid-archive")[0]
+    assert archival.suite_id in alice.public_bundle.supported_suites
     arch_packet = qg.encrypt(b"30-year archive", bob.public_bundle, alice, archive=True)
     meta = qg.inspect(arch_packet)
     assert meta["suite"]["profile"] == "paranoid-archive"
@@ -740,7 +787,9 @@ def test_auto_identity_includes_archival_and_fallback_suites():
     assert SUITE_HIGH_FALLBACK.suite_id in auto_ids
 
 
-def test_cli_legacy_genkeys_succeeds_without_v2_and_export_keys_respects_v2(tmp_path, monkeypatch):
+def test_cli_legacy_genkeys_succeeds_without_v2_and_export_keys_respects_v2(
+    tmp_path, monkeypatch, legacy_mechanisms
+):
     from QubitGuard import cli as cli_module
 
     runner = CliRunner()
@@ -756,10 +805,6 @@ def test_cli_legacy_genkeys_succeeds_without_v2_and_export_keys_respects_v2(tmp_
     assert res_legacy.exit_code == 0, res_legacy.output
     assert (legacy_dir / "kyber_public_key.bin").exists()
     assert (legacy_dir / "dilithium_public_key.bin").exists()
-
-    # Explicit --profile MUST fail when v2 is unsupported
-    res_v2_fail = runner.invoke(cli, ["genkeys", "-o", str(tmp_path / "v2_fail"), "--profile", "high"])
-    assert res_v2_fail.exit_code != 0
 
     # Restore real QubitGuard for export-keys test
     monkeypatch.setattr(cli_module, "QubitGuard", QubitGuard)
@@ -834,20 +879,18 @@ def test_cli_genkeys_skips_legacy_when_v1_unavailable_and_fails_if_none(tmp_path
     fail = runner.invoke(cli, ["genkeys", "-o", str(tmp_path / "none_supported")])
     assert fail.exit_code != 0
     assert "Unable to generate keys" in fail.output
+    explicit = runner.invoke(cli, ["genkeys", "-o", str(tmp_path / "v2_fail"), "--profile", "high"])
+    assert explicit.exit_code != 0
+    assert "v2 unavailable" in explicit.output
 
 
 def test_cli_rejects_v2_only_options_with_legacy_keys(tmp_path):
     runner = CliRunner()
-    cm = CryptoManager()
-    rec_priv, rec_pub = cm.generate_key_exchange_pair()
-    sig_priv, sig_pub = cm.generate_signing_pair()
-
     recipient_pub_path = tmp_path / "recipient_pub.bin"
     signer_priv_path = tmp_path / "signer_priv.bin"
     signer_pub_path = tmp_path / "dilithium_public_key.bin"
-    recipient_pub_path.write_bytes(rec_pub)
-    signer_priv_path.write_bytes(sig_priv)
-    signer_pub_path.write_bytes(sig_pub)
+    for path in (recipient_pub_path, signer_priv_path, signer_pub_path):
+        path.write_bytes(b"legacy key placeholder")
 
     enc = runner.invoke(
         cli,
@@ -882,11 +925,9 @@ def test_cli_rejects_v2_only_options_with_legacy_keys(tmp_path):
     assert "--passphrase" in enc_pw.output
 
     v1_pkt_path = tmp_path / "legacy.enc"
-    cm.signing_private_key = sig_priv
-    cm.signing_public_key = sig_pub
-    v1_pkt_path.write_bytes(cm.encrypt_data(b"legacy message", rec_pub))
+    v1_pkt_path.write_bytes(b"\x01" + bytes(32))
     rec_priv_path = tmp_path / "recipient_priv.bin"
-    rec_priv_path.write_bytes(rec_priv)
+    rec_priv_path.write_bytes(b"legacy key placeholder")
 
     dec_pw = runner.invoke(
         cli,
@@ -906,7 +947,7 @@ def test_cli_rejects_v2_only_options_with_legacy_keys(tmp_path):
 
     empty_pw = runner.invoke(
         cli,
-        ["genkeys", "-o", str(tmp_path / "empty_pw"), "--passphrase", ""],
+        ["genkeys", "-o", str(tmp_path / "empty_pw"), "--profile", "balanced", "--passphrase", ""],
     )
     assert empty_pw.exit_code != 0
     assert "Passphrase cannot be empty" in empty_pw.output
@@ -926,7 +967,8 @@ def test_cli_rejects_v2_only_options_with_legacy_keys(tmp_path):
     assert "--profile/--passphrase" in sign_res.output
 
 
-def test_cli_genkeys_preserves_existing_keypair_on_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
+def test_cli_genkeys_preserves_existing_keypair_on_failure(tmp_path, monkeypatch, failure):
     runner = CliRunner()
     key_dir = tmp_path / "existing_keys"
     res = runner.invoke(cli, ["genkeys", "-o", str(key_dir), "--profile", "balanced"])
@@ -937,24 +979,182 @@ def test_cli_genkeys_preserves_existing_keypair_on_failure(tmp_path, monkeypatch
 
     # 1. Regenerating with an empty passphrase must fail without overwriting public.qgk or private.qgk
     bad_pw = runner.invoke(
-        cli, ["genkeys", "-o", str(key_dir), "--profile", "high", "--passphrase", ""]
+        cli, ["genkeys", "-o", str(key_dir), "--profile", "balanced", "--passphrase", ""]
     )
     assert bad_pw.exit_code != 0
     assert (key_dir / "public.qgk").read_text(encoding="utf-8") == orig_pub
     assert (key_dir / "private.qgk").read_text(encoding="utf-8") == orig_priv
-    assert sorted(p.name for p in key_dir.iterdir()) == ["private.qgk", "public.qgk"]
+    assert sorted(p.name for p in key_dir.iterdir()) == [".qubitguard-genkeys.lock", "private.qgk", "public.qgk"]
 
     # 2. Failure replacing public.qgk after private.qgk must roll back private.qgk
     real_replace = os.replace
+    operations = []
 
     def fail_on_public_replace(src, dst):
         if Path(dst).name == "public.qgk":
-            raise OSError("simulated public replace failure")
-        return real_replace(src, dst)
+            operations.append("public replacement rejected")
+            raise failure("simulated public replace failure")
+        real_replace(src, dst)
+        if Path(dst).name == "private.qgk" and Path(src).suffix == ".tmp":
+            operations.append("private replacement succeeded")
 
     monkeypatch.setattr(os, "replace", fail_on_public_replace)
-    bad_io = runner.invoke(cli, ["genkeys", "-o", str(key_dir), "--profile", "high"])
+    bad_io = runner.invoke(cli, ["genkeys", "-o", str(key_dir), "--profile", "balanced"])
     assert bad_io.exit_code != 0
+    assert operations == ["private replacement succeeded", "public replacement rejected"]
     assert (key_dir / "public.qgk").read_text(encoding="utf-8") == orig_pub
     assert (key_dir / "private.qgk").read_text(encoding="utf-8") == orig_priv
-    assert sorted(p.name for p in key_dir.iterdir()) == ["private.qgk", "public.qgk"]
+    assert sorted(p.name for p in key_dir.iterdir()) == [".qubitguard-genkeys.lock", "private.qgk", "public.qgk"]
+
+
+def test_scrypt_write_fallback_does_not_change_read_kdf(tmp_path, monkeypatch):
+    from cryptography.exceptions import UnsupportedAlgorithm
+    from QubitGuard import hybrid
+
+    calls = []
+    derive = hybrid._derive_keystore_key
+
+    def derive_on_backend(passphrase, salt, name, params):
+        calls.append(name)
+        if name == "argon2id":
+            raise UnsupportedAlgorithm("Argon2id unavailable")
+        return derive(passphrase, salt, name, params)
+
+    monkeypatch.setattr(hybrid, "_derive_keystore_key", derive_on_backend)
+    result = CliRunner().invoke(
+        cli, ["genkeys", "-o", str(tmp_path), "--profile", "balanced", "--passphrase", "secret"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "(encrypted)" in result.output
+    path = tmp_path / "private.qgk"
+    saved = json.loads(path.read_text())
+    assert saved["kdf"] == "scrypt"
+    assert calls == ["argon2id", "scrypt"]
+    identity = Identity.load_private(path, passphrase="secret")
+    assert identity.public_bundle.to_dict() == PublicKeyBundle.load(tmp_path / "public.qgk").to_dict()
+
+    calls.clear()
+    saved.update(kdf="argon2id", kdf_params={"iterations": 3, "lanes": 2, "memory_cost": 65536})
+    with pytest.raises(ValueError, match="KDF 'argon2id' is not supported"):
+        Identity.from_private_dict(saved, passphrase="secret")
+    assert calls == ["argon2id"]
+
+
+def test_archive_generation_requires_code_based_suite():
+    registry = CipherSuiteRegistry(
+        enabled_kems=SUITE_PARANOID.pq_kems, enabled_sigs=SUITE_PARANOID.pq_signatures
+    )
+    qg = QubitGuard(profile="paranoid-archive", registry=registry)
+    assert registry.resolve_profile("paranoid-archive") == SUITE_PARANOID
+    with pytest.raises(RuntimeError, match="requires a supported Classic McEliece suite"):
+        qg.generate_identity()
+
+
+@pytest.mark.parametrize("constraint", ["policy", "keys"])
+def test_explicit_signing_uses_permitted_variant_with_keys(constraint):
+    qg = QubitGuard(profile="paranoid")
+    sender = qg.generate_identity(profile="auto")
+    primary = qg.registry.resolve_signature_profile("paranoid")
+    candidates = (SUITE_PARANOID_FALLBACK, SUITE_PARANOID_FALLBACK_SLH_DSA)
+    fallback = next(
+        (suite for suite in candidates if suite != primary
+         and suite.suite_id in sender.public_bundle.supported_suites
+         and suite.pq_signatures != primary.pq_signatures),
+        None,
+    )
+    if fallback is None or primary.suite_id not in sender.public_bundle.supported_suites:
+        pytest.skip("Requires supported primary and fallback paranoid suites")
+    signature = qg.sign(b"payload", sender, profile="paranoid")
+    assert qg.inspect(signature)["suite"]["suite_id_int"] == primary.suite_id
+
+    if constraint == "policy":
+        sender.public_bundle.supported_suites[:] = [fallback.suite_id]
+    else:
+        del sender.sig_private_keys[primary.pq_signatures[0]]
+    signature = qg.sign(b"payload", sender, profile="paranoid")
+    assert qg.inspect(signature)["suite"]["suite_id_int"] == fallback.suite_id
+    assert qg.verify(b"payload", signature, sender.public_bundle)
+
+
+@pytest.mark.parametrize("restore_failure", [OSError, KeyboardInterrupt])
+def test_genkeys_retains_backup_when_restore_fails(tmp_path, monkeypatch, restore_failure):
+    runner = CliRunner()
+    args = ["genkeys", "-o", str(tmp_path), "--profile", "balanced"]
+    assert runner.invoke(cli, args).exit_code == 0
+    original = (tmp_path / "private.qgk").read_bytes()
+    real_replace = os.replace
+
+    def failed_commit_and_restore(src, dst):
+        if Path(dst).name == "public.qgk":
+            raise KeyboardInterrupt()
+        if Path(src).suffix == ".bak":
+            raise restore_failure()
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", failed_commit_and_restore)
+    result = runner.invoke(cli, args)
+    assert result.exit_code != 0
+    backup, = tmp_path.glob(".private.qgk.*.bak")
+    assert str(backup) in result.output
+    assert backup.read_bytes() == original
+
+
+@pytest.mark.parametrize("after_move", ["private.qgk", "public.qgk"])
+def test_genkeys_interrupt_after_rename_leaves_matching_pair(tmp_path, monkeypatch, after_move):
+    runner = CliRunner()
+    args = ["genkeys", "-o", str(tmp_path), "--profile", "balanced"]
+    assert runner.invoke(cli, [*args, "--owner", "original"]).exit_code == 0
+    real_replace = os.replace
+
+    def interrupted_replace(src, dst):
+        real_replace(src, dst)
+        if Path(dst).name == after_move and Path(src).suffix == ".tmp":
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(os, "replace", interrupted_replace)
+    assert runner.invoke(cli, [*args, "--owner", "replacement"]).exit_code != 0
+    bundle = PublicKeyBundle.load(tmp_path / "public.qgk")
+    assert bundle.owner == ("original" if after_move == "private.qgk" else "replacement")
+    assert Identity.load_private(tmp_path / "private.qgk").public_bundle.to_dict() == bundle.to_dict()
+    assert not list(tmp_path.glob("*.bak"))
+
+
+def test_genkeys_serializes_concurrent_replacements(tmp_path, monkeypatch):
+    from QubitGuard.cli import _stage_and_save_v2_keypair
+
+    qg = QubitGuard(profile="balanced")
+    first = qg.generate_identity(owner="first")
+    second = qg.generate_identity(owner="second")
+    first_replaced_private = Event()
+    second_staged = Event()
+    finish_first = Event()
+    real_replace = os.replace
+
+    def pause_first(src, dst):
+        real_replace(src, dst)
+        if Path(dst).name == "private.qgk" and not first_replaced_private.is_set():
+            first_replaced_private.set()
+            assert finish_first.wait(5)
+
+    save_second_public = second.save_public
+
+    def signal_staged(path):
+        save_second_public(path)
+        second_staged.set()
+
+    monkeypatch.setattr(os, "replace", pause_first)
+    monkeypatch.setattr(second, "save_public", signal_staged)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending_first = pool.submit(_stage_and_save_v2_keypair, first, tmp_path)
+        try:
+            assert first_replaced_private.wait(5)
+            pending_second = pool.submit(_stage_and_save_v2_keypair, second, tmp_path)
+            assert second_staged.wait(5)
+            with pytest.raises(TimeoutError):
+                pending_second.result(timeout=0.2)
+        finally:
+            finish_first.set()
+        pending_first.result()
+        pending_second.result()
+    assert PublicKeyBundle.load(tmp_path / "public.qgk").owner == "second"
+    assert Identity.load_private(tmp_path / "private.qgk").public_bundle.owner == "second"
