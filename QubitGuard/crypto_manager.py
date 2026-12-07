@@ -40,6 +40,7 @@ Security Note:
     scheme is compromised.
 """
 
+import hmac
 import os
 import logging
 import sqlite3
@@ -575,7 +576,7 @@ class AuditLog:
         4. Monitor for unauthorized modifications
     """
 
-    def __init__(self, crypto_manager, db_path='audit_log.db'):
+    def __init__(self, crypto_manager, db_path='audit_log.db', trusted_public_keys=None):
         """Initialize the secure audit logging system.
 
         Sets up a cryptographically secured audit log with:
@@ -588,16 +589,19 @@ class AuditLog:
                 provides signing and verification capabilities.
             db_path (str, optional): Path to the SQLite database file.
                 Defaults to 'audit_log.db'.
+            trusted_public_keys (iterable of bytes, optional): Additional
+                explicitly trusted historical system public keys accepted
+                during verification (e.g., after key rotation).
 
         Database Schema:
             - id: Unique identifier for each log entry
             - event: The actual event data being logged
             - signature: Quantum-resistant digital signature
-            - public_key: Verification key for the signature
+            - public_key: Key identifier/public key recorded with the entry
 
         Security Features:
             - Atomic transactions
-            - Signature verification
+            - Signature verification pinned to trusted system keys
             - Tamper detection
 
         Note:
@@ -608,9 +612,27 @@ class AuditLog:
         """
         self.crypto_manager = crypto_manager
         self.db_path = db_path
+        self.trusted_public_keys = [
+            bytes(key) for key in (trusted_public_keys or ()) if key is not None
+        ]
         self.conn = sqlite3.connect(db_path)
         self.conn.execute('''CREATE TABLE IF NOT EXISTS audit_log
                              (id INTEGER PRIMARY KEY, event TEXT, signature BLOB, public_key BLOB)''')
+
+    def _get_trusted_public_keys(self, extra_trusted_keys=None):
+        """Return the list of explicitly trusted system public keys."""
+        trusted = []
+        current_key = self.crypto_manager.signing_public_key
+        if isinstance(current_key, (bytes, bytearray, memoryview)) and len(current_key) > 0:
+            trusted.append(bytes(current_key))
+        for key in self.trusted_public_keys:
+            if isinstance(key, (bytes, bytearray, memoryview)) and len(key) > 0:
+                trusted.append(bytes(key))
+        if extra_trusted_keys:
+            for key in extra_trusted_keys:
+                if isinstance(key, (bytes, bytearray, memoryview)) and len(key) > 0:
+                    trusted.append(bytes(key))
+        return trusted
 
     def log_event(self, event):
         """Record an event with quantum-resistant digital signature.
@@ -640,40 +662,59 @@ class AuditLog:
                           (event, signature, public_key_bytes))
         self.conn.commit()
 
-    def verify_log_entry(self, entry_id):
+    def verify_log_entry(self, entry_id, trusted_public_keys=None):
         """Verify the cryptographic integrity of a logged event.
 
         This method performs a comprehensive verification by:
         1. Retrieving the log entry and its signature
-        2. Validating the signature using the stored public key
-        3. Ensuring the event hasn't been tampered with
+        2. Matching the entry's recorded key against the trusted system key(s)
+        3. Validating the signature strictly with the matched trusted key
 
         Args:
             entry_id (int): The ID of the log entry to verify
+            trusted_public_keys (iterable of bytes, optional): Additional
+                explicitly trusted historical system public keys to accept
+                for this verification call.
 
         Returns:
-            bool: True if the signature is valid, False otherwise
-
-        Raises:
-            Exception: If signature verification fails
+            bool: True if the signature is valid under a trusted system key,
+                False otherwise
 
         Security Features:
             - Quantum-resistant verification
+            - System-key binding (rejects untrusted row-supplied keys)
             - Tamper detection
             - Complete entry validation
         """
         cursor = self.conn.execute("SELECT event, signature, public_key FROM audit_log WHERE id=?", (entry_id,))
         row = cursor.fetchone()
-        if row:
-            event, signature, public_key = row
-            # Create a new verifier for this signature
-            verifier = OQS.Signature(self.crypto_manager.signature_algorithm)
-            try:
-                return verifier.verify(event.encode(), signature, public_key)
-            except Exception as e:
-                logging.error(f"Error verifying log entry: {e}")
-                return False
-        return False
+        if not row:
+            return False
+
+        event, signature, row_public_key = row
+        trusted_keys = self._get_trusted_public_keys(trusted_public_keys)
+        if not trusted_keys:
+            logging.error("No trusted signing public key available for audit log verification")
+            return False
+
+        matched_trusted_key = None
+        if isinstance(row_public_key, (bytes, bytearray, memoryview)):
+            row_key_bytes = bytes(row_public_key)
+            for candidate in trusted_keys:
+                if hmac.compare_digest(row_key_bytes, candidate):
+                    matched_trusted_key = candidate
+                    break
+
+        if matched_trusted_key is None:
+            logging.warning("Audit log entry %s uses an untrusted or missing public key", entry_id)
+            return False
+
+        verifier = OQS.Signature(self.crypto_manager.signature_algorithm)
+        try:
+            return verifier.verify(event.encode(), signature, matched_trusted_key)
+        except Exception as e:
+            logging.error(f"Error verifying log entry: {e}")
+            return False
 
     def close(self):
         """Safely close the database connection.
