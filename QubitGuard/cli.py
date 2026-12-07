@@ -14,6 +14,7 @@ import base64
 import datetime
 import json
 import os
+import tempfile
 from pathlib import Path
 
 import click
@@ -37,6 +38,76 @@ from .suites import CipherSuiteRegistry, VALID_PROFILES
 def cli():
     """QubitGuard CLI - Crypto-agile post-quantum cryptographic tools."""
     pass
+
+
+def _stage_and_save_v2_keypair(identity, output_dir: Path, passphrase=None):
+    """Stage both v2 bundles before replacing existing files, preserving prior pair on failure."""
+    pub_target = output_dir / 'public.qgk'
+    priv_target = output_dir / 'private.qgk'
+
+    pub_fd, pub_tmp_str = tempfile.mkstemp(
+        dir=str(output_dir), prefix='.public.qgk.', suffix='.tmp'
+    )
+    os.close(pub_fd)
+    priv_fd, priv_tmp_str = tempfile.mkstemp(
+        dir=str(output_dir), prefix='.private.qgk.', suffix='.tmp'
+    )
+    if hasattr(os, 'fchmod'):
+        try:
+            os.fchmod(priv_fd, 0o600)
+        except OSError:
+            pass
+    os.close(priv_fd)
+
+    pub_tmp = Path(pub_tmp_str)
+    priv_tmp = Path(priv_tmp_str)
+    priv_backup = None
+    priv_replaced = False
+
+    try:
+        identity.save_private(priv_tmp, passphrase=passphrase)
+        identity.save_public(pub_tmp)
+
+        if priv_target.exists():
+            bak_fd, bak_str = tempfile.mkstemp(
+                dir=str(output_dir), prefix='.private.qgk.', suffix='.bak'
+            )
+            if hasattr(os, 'fchmod'):
+                try:
+                    os.fchmod(bak_fd, 0o600)
+                except OSError:
+                    pass
+            with os.fdopen(bak_fd, 'wb') as bak_f:
+                bak_f.write(priv_target.read_bytes())
+                bak_f.flush()
+                os.fsync(bak_f.fileno())
+            priv_backup = Path(bak_str)
+
+        os.replace(priv_tmp, priv_target)
+        priv_replaced = True
+        os.replace(pub_tmp, pub_target)
+        return pub_target, priv_target
+    except Exception:
+        if priv_replaced:
+            if priv_backup is not None and priv_backup.exists():
+                try:
+                    os.replace(priv_backup, priv_target)
+                    priv_backup = None
+                except OSError:
+                    pass
+            else:
+                try:
+                    priv_target.unlink()
+                except OSError:
+                    pass
+        raise
+    finally:
+        for leftover in (pub_tmp, priv_tmp, priv_backup):
+            if leftover is not None:
+                try:
+                    leftover.unlink()
+                except OSError:
+                    pass
 
 
 @cli.command()
@@ -99,9 +170,8 @@ def genkeys(output_dir, profile, passphrase, owner):
     try:
         qg = QubitGuard(profile=target_profile)
         identity = qg.generate_identity(owner=owner_name, profile=target_profile)
-        pub_bundle_path = identity.save_public(output_dir / 'public.qgk')
-        priv_bundle_path = identity.save_private(
-            output_dir / 'private.qgk', passphrase=passphrase
+        pub_bundle_path, priv_bundle_path = _stage_and_save_v2_keypair(
+            identity, output_dir, passphrase=passphrase
         )
     except ValueError as exc:
         raise click.ClickException(str(exc))

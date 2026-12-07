@@ -305,6 +305,8 @@ def test_key_bundle_persistence_and_passphrase_protection(tmp_path):
 
 
 def test_key_bundle_rejects_empty_passphrase_and_excessive_kdf_params(tmp_path):
+    from QubitGuard.hybrid import _validate_kdf_params
+
     qg = QubitGuard(profile="high")
     alice = qg.generate_identity(owner="alice")
 
@@ -313,20 +315,45 @@ def test_key_bundle_rejects_empty_passphrase_and_excessive_kdf_params(tmp_path):
 
     priv_path = tmp_path / "alice_private.qgk"
     alice.save_private(priv_path, passphrase="valid-passphrase")
-    tampered = json.loads(priv_path.read_text(encoding="utf-8"))
-    tampered["kdf_params"]["memory_cost"] = 10**9
-    priv_path.write_text(json.dumps(tampered), encoding="utf-8")
+    original = json.loads(priv_path.read_text(encoding="utf-8"))
+    kdf_name = original["kdf"]
+
+    # Mutate excessive parameter belonging to the bundle's actual KDF
+    tampered_excessive = json.loads(json.dumps(original))
+    if kdf_name == "argon2id":
+        tampered_excessive["kdf_params"]["memory_cost"] = 10**9
+    else:
+        tampered_excessive["kdf_params"]["n"] = 2**25
+    priv_path.write_text(json.dumps(tampered_excessive), encoding="utf-8")
 
     with pytest.raises(ValueError, match="Failed to decrypt private key bundle"):
         Identity.load_private(priv_path, passphrase="valid-passphrase")
 
-    tampered_bool = json.loads(priv_path.read_text(encoding="utf-8"))
-    tampered_bool["kdf_params"]["memory_cost"] = 65536
-    tampered_bool["kdf_params"]["iterations"] = True
+    # Restore valid params and mutate a boolean into an integer parameter of the actual KDF
+    tampered_bool = json.loads(json.dumps(original))
+    if kdf_name == "argon2id":
+        tampered_bool["kdf_params"]["iterations"] = True
+    else:
+        tampered_bool["kdf_params"]["p"] = True
     priv_path.write_text(json.dumps(tampered_bool), encoding="utf-8")
 
     with pytest.raises(ValueError, match="Failed to decrypt private key bundle"):
         Identity.load_private(priv_path, passphrase="valid-passphrase")
+
+    # Explicitly validate both Argon2id and Scrypt parameter guards regardless of active build
+    with pytest.raises(ValueError):
+        _validate_kdf_params("argon2id", {"iterations": 3, "lanes": 2, "memory_cost": 10**9})
+    with pytest.raises(ValueError):
+        _validate_kdf_params("argon2id", {"iterations": True, "lanes": 2, "memory_cost": 65536})
+    with pytest.raises(ValueError):
+        _validate_kdf_params("scrypt", {"n": 2**25, "r": 8, "p": 1})
+    with pytest.raises(ValueError):
+        _validate_kdf_params("scrypt", {"n": 2**15, "r": 8, "p": True})
+    assert _validate_kdf_params("scrypt", {"n": 2**15, "r": 8, "p": 1}) == {
+        "n": 2**15,
+        "r": 8,
+        "p": 1,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -897,3 +924,37 @@ def test_cli_rejects_v2_only_options_with_legacy_keys(tmp_path):
     )
     assert sign_res.exit_code != 0
     assert "--profile/--passphrase" in sign_res.output
+
+
+def test_cli_genkeys_preserves_existing_keypair_on_failure(tmp_path, monkeypatch):
+    runner = CliRunner()
+    key_dir = tmp_path / "existing_keys"
+    res = runner.invoke(cli, ["genkeys", "-o", str(key_dir), "--profile", "balanced"])
+    assert res.exit_code == 0, res.output
+
+    orig_pub = (key_dir / "public.qgk").read_text(encoding="utf-8")
+    orig_priv = (key_dir / "private.qgk").read_text(encoding="utf-8")
+
+    # 1. Regenerating with an empty passphrase must fail without overwriting public.qgk or private.qgk
+    bad_pw = runner.invoke(
+        cli, ["genkeys", "-o", str(key_dir), "--profile", "high", "--passphrase", ""]
+    )
+    assert bad_pw.exit_code != 0
+    assert (key_dir / "public.qgk").read_text(encoding="utf-8") == orig_pub
+    assert (key_dir / "private.qgk").read_text(encoding="utf-8") == orig_priv
+    assert sorted(p.name for p in key_dir.iterdir()) == ["private.qgk", "public.qgk"]
+
+    # 2. Failure replacing public.qgk after private.qgk must roll back private.qgk
+    real_replace = os.replace
+
+    def fail_on_public_replace(src, dst):
+        if Path(dst).name == "public.qgk":
+            raise OSError("simulated public replace failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_on_public_replace)
+    bad_io = runner.invoke(cli, ["genkeys", "-o", str(key_dir), "--profile", "high"])
+    assert bad_io.exit_code != 0
+    assert (key_dir / "public.qgk").read_text(encoding="utf-8") == orig_pub
+    assert (key_dir / "private.qgk").read_text(encoding="utf-8") == orig_priv
+    assert sorted(p.name for p in key_dir.iterdir()) == ["private.qgk", "public.qgk"]
