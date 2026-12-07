@@ -3,11 +3,13 @@ KEM/multi-signature combiners, transparent auto-selection, passphrase-protected
 key bundles, anti-downgrade tamper resistance, CLI workflows, and v1 compatibility.
 """
 
+import base64
 import json
 import os
 import stat
 import struct
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from dataclasses import replace
 from threading import Event
 from pathlib import Path
 
@@ -307,6 +309,8 @@ def test_kem_combiner_binds_all_inputs():
     assert len(base) == 32
 
     assert combine_kem_secrets(0x0103, salt, algs, pks, cts, secrets) != base
+    assert combine_kem_secrets(0x0102, b"other salt", algs, pks, cts, secrets) != base
+    assert combine_kem_secrets(0x0102, salt, ("X25519", "other"), pks, cts, secrets) != base
     assert combine_kem_secrets(0x0102, salt, algs, (b"pkX", b"pk2"), cts, secrets) != base
     assert combine_kem_secrets(0x0102, salt, algs, pks, (b"ct1", b"ctX"), secrets) != base
     assert combine_kem_secrets(0x0102, salt, algs, pks, cts, (b"ssX", b"ss2")) != base
@@ -1929,3 +1933,142 @@ def test_coarse_timestamp_filesystem_adjustment_escalates_or_fails(tmp_path, mon
         _stage_and_save_v2_keypair(identity, fail_dir, ensure_newer_than=(stuck_bin,))
     assert not (fail_dir / "public.qgk").exists()
     assert not (fail_dir / "private.qgk").exists()
+
+
+@pytest.mark.parametrize(
+    ("size_delta", "archive", "expected"),
+    [
+        (-1, False, SUITE_HIGH),
+        (0, False, SUITE_HIGH),
+        (1, False, SUITE_PARANOID),
+        (1, True, SUITE_PARANOID_ARCHIVE),
+    ],
+)
+def test_auto_negotiation_at_payload_cutoff(size_delta, archive, expected):
+    registry = CipherSuiteRegistry(
+        enabled_kems={"ML-KEM-1024", "FrodoKEM-1344-SHAKE", "Classic-McEliece-6960119f"},
+        enabled_sigs={"ML-DSA-87", "SPHINCS+-SHA2-256f-simple", "SPHINCS+-SHAKE-256s-simple"},
+        kem_ciphertext_lengths={"FrodoKEM-1344-SHAKE": FRODO_1344_UNSALTED_CT_LEN},
+    )
+    selected = registry.select_compatible_suite(
+        "auto",
+        recipient_kem_algs=set(SUITE_PARANOID.kems) | set(SUITE_PARANOID_ARCHIVE.kems),
+        sender_sig_algs=set(SUITE_HIGH.signatures)
+        | set(SUITE_PARANOID.signatures)
+        | set(SUITE_PARANOID_ARCHIVE.signatures),
+        payload_size=AUTO_PARANOID_PAYLOAD_THRESHOLD + size_delta,
+        archive=archive,
+    )
+    assert selected == expected
+
+
+@pytest.mark.parametrize(
+    ("allowed_suite_ids", "missing_kem", "missing_sig"),
+    [
+        pytest.param([], None, None, id="empty-suite-policy"),
+        pytest.param([SUITE_HIGH.suite_id], "ML-KEM-1024", None, id="recipient-missing-kem"),
+        pytest.param([SUITE_HIGH.suite_id], None, "ML-DSA-87", id="sender-missing-signing-key"),
+    ],
+)
+def test_auto_negotiation_requires_policy_and_both_parties_keys(
+    allowed_suite_ids, missing_kem, missing_sig
+):
+    registry = CipherSuiteRegistry(enabled_kems={"ML-KEM-1024"}, enabled_sigs={"ML-DSA-87"})
+
+    with pytest.raises(ValueError, match="No mutually compatible post-quantum cipher suite"):
+        registry.select_compatible_suite(
+            "auto",
+            recipient_kem_algs=set(SUITE_HIGH.kems) - {missing_kem},
+            sender_sig_algs=set(SUITE_HIGH.signatures) - {missing_sig},
+            allowed_suite_ids=allowed_suite_ids,
+        )
+
+
+@pytest.mark.parametrize(
+    ("algorithms", "public_keys", "ciphertexts", "secrets"),
+    [
+        pytest.param((), (), (), (), id="no-components"),
+        pytest.param(("X25519",), (), (b"ct",), (b"ss",), id="missing-public-key"),
+        pytest.param(("X25519",), (b"pk",), (), (b"ss",), id="missing-ciphertext"),
+        pytest.param(("X25519",), (b"pk",), (b"ct",), (b"ss", b"extra"), id="extra-secret"),
+    ],
+)
+def test_kem_combiner_rejects_unpaired_inputs(algorithms, public_keys, ciphertexts, secrets):
+    with pytest.raises(ValueError, match="Mismatched or empty KEM combiner inputs"):
+        combine_kem_secrets(
+            SUITE_BALANCED.suite_id, b"salt", algorithms, public_keys, ciphertexts, secrets
+        )
+
+
+def test_decrypt_checks_recipient_policy_and_signature_before_decapsulation(monkeypatch):
+    from QubitGuard import hybrid
+
+    qg = QubitGuard(profile="balanced")
+    sender = qg.generate_identity(owner="sender")
+    recipient = qg.generate_identity(owner="recipient")
+    packet = qg.encrypt(b"", recipient.public_bundle, sender)
+    assert qg.decrypt(packet, recipient, sender.public_bundle) == b""
+
+    restricted_recipient = replace(
+        recipient, public_bundle=replace(recipient.public_bundle, supported_suites=[])
+    )
+
+    def unexpected_decapsulation(*args, **kwargs):
+        pytest.fail("Decapsulation must run only after policy and signature checks pass")
+
+    monkeypatch.setattr(hybrid, "hybrid_decapsulate", unexpected_decapsulation)
+
+    with pytest.raises(ValueError, match="recipient key policy"):
+        qg.decrypt(packet, restricted_recipient, sender.public_bundle)
+    with pytest.raises(ValueError, match="Multi-signature verification failed"):
+        qg.decrypt(_flip_byte(packet, -1), recipient, sender.public_bundle)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "format_args", "expected_version"),
+    [
+        (".json", [], 1),
+        (".qgk", [], 2),
+        (".json", ["--format", "v2"], 2),
+    ],
+)
+def test_cli_export_selects_format_with_newer_legacy_keys(
+    tmp_path, suffix, format_args, expected_version
+):
+    key_dir = tmp_path / "alice_keys"
+    bundle = PublicKeyBundle(
+        profile="balanced",
+        default_suite_id=SUITE_BALANCED.suite_id,
+        supported_suites=[SUITE_BALANCED.suite_id],
+        kem_public_keys={"X25519": b"v2-kem"},
+        sig_public_keys={"Ed25519": b"v2-signature"},
+        owner="alice",
+    )
+    public_path = bundle.save(key_dir / "public.qgk")
+    os.utime(public_path, (1_700_000_000, 1_700_000_000))
+    legacy_keys = {
+        "kyber_public_key.bin": b"legacy-kem",
+        "dilithium_public_key.bin": b"legacy-signature",
+    }
+    for filename, key in legacy_keys.items():
+        path = key_dir / filename
+        path.write_bytes(key)
+        os.utime(path, (1_700_000_010, 1_700_000_010))
+
+    runner = CliRunner()
+    exported = tmp_path / f"exported{suffix}"
+    result = runner.invoke(cli, ["export-keys", str(exported), "-k", str(key_dir), *format_args])
+    assert result.exit_code == 0, result.output
+
+    if expected_version == 2:
+        assert PublicKeyBundle.load(exported) == bundle
+    else:
+        document = json.loads(exported.read_text(encoding="utf-8"))
+        assert base64.b64decode(document["public_key"]) == legacy_keys["kyber_public_key.bin"]
+        assert base64.b64decode(document["signing_public_key"]) == legacy_keys["dilithium_public_key.bin"]
+
+        imported = tmp_path / "imported"
+        result = runner.invoke(cli, ["import-keys", str(exported), "-o", str(imported)])
+        assert result.exit_code == 0, result.output
+        assert (imported / "public_key.bin").read_bytes() == legacy_keys["kyber_public_key.bin"]
+        assert (imported / "signing_public_key.bin").read_bytes() == legacy_keys["dilithium_public_key.bin"]

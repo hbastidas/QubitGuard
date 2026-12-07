@@ -170,10 +170,17 @@ def test_verify_log_entry_supports_trusted_historical_keys(crypto_manager, temp_
         assert log.verify_log_entry(1) is False
         assert log.verify_log_entry(2) is True
         assert log.verify_log_entry(1, trusted_public_keys=[old_pub]) is True
+        assert log.verify_log_entry(1) is False  # Per-call trust must not persist.
 
     # Also works when trusted historical keys are registered on AuditLog init
     with AuditLog(crypto_manager, temp_db_path, trusted_public_keys=[old_pub]) as log:
         assert log.verify_log_entry(1) is True
+        assert log.verify_log_entry(2) is True
+
+        # Trusting both keys does not permit changing an entry's recorded signer.
+        log.conn.execute("UPDATE audit_log SET public_key = ? WHERE id = ?", (new_pub, 1))
+        log.conn.commit()
+        assert log.verify_log_entry(1) is False
         assert log.verify_log_entry(2) is True
 
 def test_verify_log_entry_fails_closed_without_trusted_keys(audit_log):
