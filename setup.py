@@ -1,8 +1,8 @@
 from setuptools import setup, find_packages
 
 setup(
-    name='QubitGuard',
-    version='0.2.0',
+    name='qubitguard',
+    version='0.3.0-dev',
     packages=find_packages(),
     install_requires=[
         'cryptography>=41.0.0',
@@ -17,9 +17,8 @@ setup(
     author='Heber Bastidas',
     author_email='heberbastidas@gmail.com',
     description='Post-quantum cryptographic suite for quantum-resistant security',
-    long_description=open('README.md').read(),
-    long_description_content_type='text/markdown',
-    url='https://github.com/hbastidas/QubitGuard',
+    # Removed long_description and its content type definition 
+    # as metadata is now correctly managed by pyproject.toml
     classifiers=[
         'Development Status :: 3 - Alpha',
         'Intended Audience :: Developers',

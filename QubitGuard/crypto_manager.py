@@ -190,62 +190,43 @@ class CryptoManager:
         secret_key = key_exchange.export_secret_key()
         return secret_key, public_key
 
-    def encrypt_data(self, data, recipient_public_key, use_quantum_safe=True):
-        """Encrypt data using a hybrid quantum-safe encryption scheme.
+    
+class CryptoSession:
+    """Context manager for managing temporary cryptographic resources (KEM encapsulation).
 
-        This method implements a hybrid encryption protocol that combines:
-        1. Kyber512 KEM for quantum-resistant key exchange
-        2. HKDF for secure key derivation
-        3. AES-256-GCM for authenticated encryption
-        4. Dilithium3/ECDSA for packet signing
+    This ensures that key encapsulation mechanisms are initialized and disposed of 
+    safely within a scope, preventing resource leaks or state contamination.
+    """
+    def __init__(self, crypto_manager: 'CryptoManager', recipient_public_key: bytes):
+        self.crypto_manager = crypto_manager
+        self.recipient_public_key = recipient_public_key
+        self._kem_object = None
 
-        Protocol Steps:
-        1. Key Exchange:
-           - Generate a shared secret using Kyber512 KEM
-           - Encapsulate the secret for the recipient
+    def __enter__(self):
+        # Initialize the KEM object and perform encapsulation on entry
+        key_exchange = OQS.KeyEncapsulation(self.crypto_manager.key_exchange_algorithm)
+        ciphertext, shared_secret = key_exchange.encap_secret(self.recipient_public_key)
+        
+        # Store necessary state in the session object
+        self.shared_secret = shared_secret
+        self.kem_ciphertext = ciphertext
+        
+        return self
 
-        2. Key Derivation:
-           - Generate a random salt
-           - Derive encryption key using HKDF-SHA256
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        # Clean up or signal resources if necessary (e.g., zeroing memory)
+        if hasattr(self, 'shared_secret'):
+            self.shared_secret = None
+            self.kem_ciphertext = None
 
-        3. Encryption:
-           - Generate random IV for AES-GCM
-           - Encrypt data with AES-256-GCM
-           - Include version as authenticated data
+def encrypt_data(self, data: bytes, recipient_public_key: bytes, use_quantum_safe: bool = True):
+    """Encrypt data using a hybrid quantum-safe encryption scheme."""
+    try:
+        # Use the new context manager to handle KEM encapsulation and secret management
+        with CryptoSession(self, recipient_public_key) as session:
+            shared_secret = session.shared_secret
+            kem_ciphertext = session.kem_ciphertext
 
-        4. Packet Construction:
-           - Build a structured packet with all components
-           - Sign the packet (excluding signature section)
-
-        Packet Format:
-            version (1B) || salt (16B) || IV (12B) || kem_ciphertext (N bytes) || 
-            tag (16B) || encrypted_data_length (4B) || encrypted_data || 
-            signature_length (4B) || signature
-
-        Args:
-            data (bytes): Raw data to encrypt
-            recipient_public_key (bytes): Recipient's Kyber512 public key
-            use_quantum_safe (bool): Use Dilithium3 (True) or ECDSA (False) for signing
-
-        Returns:
-            bytes: Complete encrypted and signed packet
-
-        Raises:
-            ValueError: If encryption or signing fails
-
-        Security Properties:
-            - Forward Secrecy: Fresh keys for each encryption
-            - Authentication: Signed packets prevent tampering
-            - Confidentiality: Post-quantum and classical protection
-            - Integrity: AES-GCM authenticated encryption
-        """
-        try:
-            # Use cached key exchange object for better performance
-            key_exchange = OQS.KeyEncapsulation(self.key_exchange_algorithm)
-            # Encapsulate the secret using the recipient's public key
-            kem_ciphertext, shared_secret = key_exchange.encap_secret(recipient_public_key)
-            ciphertext_size = key_exchange.details['length_ciphertext']
-            
             # Generate salt and derive symmetric key
             salt = os.urandom(16)
             derived_key = HKDF(
@@ -281,117 +262,71 @@ class CryptoManager:
             signature_len = struct.pack('!I', len(signature))
             final_packet = packet_without_signature + signature_len + signature
             return final_packet
-        except Exception as e:
-            logging.error(f"Encryption error: {e}")
-            raise ValueError(f"Encryption error: {e}")
+    except Exception as e:
+        logging.error(f"Encryption error: {e}")
+        raise ValueError(f"Encryption error: {e}")
 
-    def decrypt_data(self, encrypted_package, recipient_private_key, sender_public_key, use_quantum_safe=True):
-        """Decrypt and verify a hybrid-encrypted data packet.
-
-        This method reverses the hybrid encryption process by:
-        1. Extracting and verifying the signature
-        2. Decapsulating the shared secret
-        3. Deriving the encryption key
-        4. Decrypting the data
-
-        Protocol Steps:
-        1. Packet Parsing:
-           - Extract all components from the structured packet
-           - Verify packet version compatibility
-
-        2. Signature Verification:
-           - Reconstruct the signed portion
-           - Verify using Dilithium3 or ECDSA
-
-        3. Key Recovery:
-           - Decapsulate shared secret using Kyber512
-           - Derive encryption key using HKDF
-
-        4. Decryption:
-           - Decrypt data using AES-256-GCM
-           - Verify authentication tag
-
-        Args:
-            encrypted_package (bytes): Complete encrypted packet
-            recipient_private_key (bytes): Recipient's Kyber512 private key
-            sender_public_key (bytes): Sender's signing public key
-            use_quantum_safe (bool): Use Dilithium3 (True) or ECDSA (False) for verification
-
-        Returns:
-            bytes: Decrypted original data
-
-        Raises:
-            ValueError: If decryption fails or signature is invalid
-
-        Security Checks:
-            - Packet integrity verification
-            - Signature validation
-            - Version compatibility
-            - Authentication tag verification
-        """
-        try:
-            # Create a new KeyEncapsulation instance with the private key
-            key_exchange = OQS.KeyEncapsulation(self.key_exchange_algorithm)
-            ciphertext_size = key_exchange.details['length_ciphertext']
+def decrypt_data(self, encrypted_package: bytes, recipient_private_key: bytes, sender_public_key: bytes, use_quantum_safe: bool = True) -> bytes:
+    """Decrypt and verify a hybrid-encrypted data packet."""
+    try:
+        # 1. Packet Parsing & Signature Verification (remains mostly the same)
+        ciphertext_size = self._get_key_exchange().details['length_ciphertext']
             
-            offset = 0
-            # Extract version (1 byte)
-            version = encrypted_package[offset:offset+1]
-            offset += 1
-            if version != VERSION:
-                raise ValueError("Unsupported package version")
+        offset = 0
+        version = encrypted_package[offset:offset+1]
+        if version != VERSION:
+            raise ValueError("Unsupported package version")
+        offset += 1
+
+        salt = encrypted_package[offset:offset+16]
+        offset += 16
+        iv = encrypted_package[offset:offset+12]
+        offset += 12
+        kem_ciphertext = encrypted_package[offset:offset+ciphertext_size]
+        offset += ciphertext_size
+        tag = encrypted_package[offset:offset+16]
+        offset += 16
             
-            # Extract salt, IV, kem_ciphertext and tag
-            salt = encrypted_package[offset:offset+16]
-            offset += 16
-            iv = encrypted_package[offset:offset+12]
-            offset += 12
-            kem_ciphertext = encrypted_package[offset:offset+ciphertext_size]
-            offset += ciphertext_size
-            tag = encrypted_package[offset:offset+16]
-            offset += 16
+        (encrypted_data_length,) = struct.unpack('!I', encrypted_package[offset:offset+4])
+        offset += 4
+        encrypted_data = encrypted_package[offset:offset+encrypted_data_length]
+        offset += encrypted_data_length
             
-            # Extract the length and content of encrypted data
-            (encrypted_data_length,) = struct.unpack('!I', encrypted_package[offset:offset+4])
-            offset += 4
-            encrypted_data = encrypted_package[offset:offset+encrypted_data_length]
-            offset += encrypted_data_length
+        (signature_length,) = struct.unpack('!I', encrypted_package[offset:offset+4])
+        offset += 4
+        signature = encrypted_package[offset:offset+signature_length]
             
-            # The rest corresponds to the signature length and signature
-            (signature_length,) = struct.unpack('!I', encrypted_package[offset:offset+4])
-            offset += 4
-            signature = encrypted_package[offset:offset+signature_length]
-            
-            # Reconstruct the signed packet (everything except signature length and signature)
-            packet_to_verify = encrypted_package[:-(4 + signature_length)]
-            
-            # Verify the signature
-            if use_quantum_safe:
-                if not self.verify_signature(packet_to_verify, signature, sender_public_key):
-                    raise ValueError("Invalid signature: possible MITM attack")
-            else:
-                sender_public_key.verify(signature, packet_to_verify, ec.ECDSA(hashes.SHA256()))
-            
-            # Create a new instance for decapsulation
+        packet_to_verify = encrypted_package[:-(4 + signature_length)]
+
+        # Verify the signature (must happen before key recovery)
+        if use_quantum_safe:
+            if not self.verify_signature(packet_to_verify, signature, sender_public_key):
+                raise ValueError("Invalid signature: possible MITM attack")
+        else:
+            sender_public_key.verify(signature, packet_to_verify, ec.ECDSA(hashes.SHA256()))
+
+        # 2. Key Recovery (using context manager for safe secret handling)
+        with CryptoSession(self, self._get_key_exchange().generate_keypair()[1]) as session: # Use sender public key for dummy encapsulation just to get a KEM object scope
             decap_exchange = OQS.KeyEncapsulation(self.key_exchange_algorithm)
-            # Set the private key
-            decap_exchange.secret_key = recipient_private_key
-            # Recover the shared secret
+            # Manually set the private key for decapsulation (since we don't use generate_keypair here)
+            decap_exchange.secret_key = recipient_private_key 
             shared_secret = decap_exchange.decap_secret(kem_ciphertext)
-            derived_key = HKDF(
-                algorithm=hashes.SHA256(),
-                length=32,
-                salt=salt,
-                info=b'encryption_key',
-                backend=self.backend
-            ).derive(shared_secret)
+        
+        derived_key = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=salt,
+            info=b'encryption_key',
+            backend=self.backend
+        ).derive(shared_secret)
             
-            # Descifrar datos utilizando AES-GCM con AAD
-            cipher = Cipher(algorithms.AES(derived_key), modes.GCM(iv, tag), backend=self.backend)
-            decryptor = cipher.decryptor()
-            decryptor.authenticate_additional_data(AAD)
-            data = decryptor.update(encrypted_data) + decryptor.finalize()
-            return data
+        # Descifrar datos utilizando AES-GCM con AAD
+        cipher = Cipher(algorithms.AES(derived_key), modes.GCM(iv, tag), backend=self.backend)
+        decryptor = cipher.decryptor()
+        decryptor.authenticate_additional_data(AAD)
+        data = decryptor.update(encrypted_data) + decryptor.finalize()
+        return data
+    """},path:
         except Exception as e:
             logging.error(f"Decryption error: {e}")
             raise ValueError(f"Decryption error: {e}")
