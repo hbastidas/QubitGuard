@@ -1,0 +1,36 @@
+# ================================================================
+# pyproject.toml - Configuration for development tools (Black, isort, mypy)
+# This file manages tool configuration and project metadata in a modern standard format.
+# We have removed the problematic [build-system] section to allow successful pip installation.
+# ================================================================
+
+[tool.black]
+line-length = 88
+target-version = ['py312']
+
+[tool.isort]
+profile = "black"
+
+[tool.mypy]
+files = "QubitGuard/"
+ignore_missing_imports = True
+strict = true
+show_error_context = true
+
+[project]
+name = "qubitguard"
+version = "0.3.0-dev" # Sincronizado con setup.py
+description = "Crypto-agile Post-Quantum Cryptographic Tools"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {file = "LICENSE"}
+authors = [{name = "Heber Bastidas", email = "heberbastidas@gmail.com"}]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "black",
+    "flake8",
+    "mypy",
+    "bandit" # For security analysis
+]
