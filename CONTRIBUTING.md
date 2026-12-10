@@ -36,8 +36,9 @@ When implementing new logic, do not just write code. You must pass it through th
 3.  **Test Coverage:** Write a new unit test case that proves your feature works AND write an integration test that forces the complete cryptographic cycle (e.g., generating keys, encrypting with the new profile, passing it through `qubitguard decrypt`, and asserting the plaintext).
 
 ### Step 3: Addressing Protocol Failures
-If a test fails or if you identify a potential security gap:
-*   **DO NOT FIX IT MANUALLY.** Instead, document the failure in your Pull Request/Issue, explaining *why* it failed (e.g., "Missing support for `paranoid-archive` KEM exchange on large payloads"). This helps us formalize the required change into a **Skill Memory**.
+**Security Protocol Validation (Mandatory for PRs)**: Before merging any PR, the author *must* run a full AppMap comparison comparing BASE vs HEAD recordings in a dedicated test branch. If `appmap-review` identifies any behavioral gap or unexpected state change, the PR must be reverted until the deviation is documented as an acceptable, intentional feature (documented in this file) or fixed.
+
+**Key Management Updates**: Any changes to key generation or usage MUST be accompanied by updates to the AppMap setup process and must pass a dedicated `appmap-gold-traces` bless cycle.
 
 ## 🔒 Security First
 Remember that QubitGuard's core strength is its defensive layering. Every piece of new code must prioritize:

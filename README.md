@@ -11,7 +11,7 @@ Instead of forcing users to pick individual algorithms or manage separate keys m
   - **Strict Multi-Signatures**: signs with every signature scheme in the suite and requires *all* signatures to verify.
   - **Self-Describing Anti-Downgrade Packets (`QGV2` / `QGS2`)**: authenticates the full header (`version`, `suite_id`, `salt`, `iv`, KEM ciphertexts) via `AES-256-GCM` AAD and covers it with digital signatures.
 - **High-Level Security Profiles**: choose `balanced`, `high`, `paranoid`, `paranoid-archive`, or `auto` — decryption and verification auto-detect the suite from the packet header with zero extra flags.
-- **Unified Encrypted Key Bundles (`.qgk`)**: single public/private bundle files per identity, with optional private-key encryption via **AES-256-GCM** with **Argon2id** (or **scrypt** if Argon2id is unavailable) (`0600` file permissions).
+- **[⚠️ IMPORTANT: REVIEW REQUIRED] New Feature Flag**: The ability to select between specific signature schemes (e.g., pure `SPHINCS+` vs. hybrid) is now exposed via a new optional `--signature-family <family>` flag on the `qubitguard sign` command, allowing for highly specialized deployments that bypass the standard multi-signature aggregation if necessary. This overrides profile settings where applicable.
 - **Packet Inspection (`inspect`)**: inspect packet version, profile, algorithms, and size breakdown without decrypting.
 - **Legacy `v1` Compatibility**: continues supporting `CryptoManager`, `KeyManager`, `AuditLog`, and legacy `.bin` key/packet formats.
 
