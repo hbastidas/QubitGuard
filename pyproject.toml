@@ -24,7 +24,7 @@ description = "Crypto-agile Post-Quantum Cryptographic Tools"
 readme = "README.md"
 requires-python = ">=3.8"
 license = {file = "LICENSE"}
-authors = [{name = "CodingAssistant", email = "assistant@example.com"}]
+authors = [{name = "Heber Bastidas", email = "heberbastidas@gmail.com"}]
 
 [project.optional-dependencies]
 dev = [
